@@ -1,5 +1,5 @@
 [package]
-name = "vaultsh-fuzz"
+name = "eazyshell-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1.4", features = ["derive"] }
 libfuzzer-sys = "0.4"
-vaultsh = { path = "..", features = ["arbitrary"] }
+eazyshell = { path = "..", features = ["arbitrary"] }
 
 [[bin]]
 name = "lexer"

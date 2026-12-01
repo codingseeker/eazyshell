@@ -1,54 +1,62 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
 
 use crate::ast::{AstNode, Command, Pipeline};
 use crate::builtins::{is_builtin_name, run_builtin};
 use crate::error::ShellError;
 use crate::expansion::{expand_cmd_word, expand_word};
+use crate::policy::AuthorizedCommand;
 use crate::shell::{Shell, status_code};
 
 pub fn eval(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
+    shell.policy.check_ast(node)?;
+    eval_checked(node, shell)
+}
+
+fn eval_checked(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
     shell.reap_jobs();
     let status = match node {
         AstNode::Command { command } => eval_command(command, shell)?,
         AstNode::Pipeline { pipeline } => eval_pipeline(pipeline, shell)?,
         AstNode::And { left, right } => {
-            let left_status = eval(left, shell)?;
+            let left_status = eval_checked(left, shell)?;
             if left_status == 0 {
-                eval(right, shell)?
+                eval_checked(right, shell)?
             } else {
                 left_status
             }
         }
         AstNode::Or { left, right } => {
-            let left_status = eval(left, shell)?;
+            let left_status = eval_checked(left, shell)?;
             if left_status != 0 {
-                eval(right, shell)?
+                eval_checked(right, shell)?
             } else {
                 left_status
             }
         }
         AstNode::Semicolon { left, right } => {
-            eval(left, shell)?;
-            eval(right, shell)?
+            eval_checked(left, shell)?;
+            eval_checked(right, shell)?
         }
         AstNode::Background { body } => eval_background(body, shell)?,
-        AstNode::Group { body } => eval(body, shell)?,
+        AstNode::Group { body } => eval_checked(body, shell)?,
         AstNode::If(s) => {
-            let cond_status = eval(&s.condition, shell)?;
+            let cond_status = eval_checked(&s.condition, shell)?;
             if cond_status == 0 {
-                eval(&s.then_body, shell)?
+                eval_checked(&s.then_body, shell)?
             } else if let Some(else_body) = &s.else_body {
-                eval(else_body, shell)?
+                eval_checked(else_body, shell)?
             } else {
                 cond_status
             }
         }
         AstNode::While(s) => {
             let mut last = 0;
-            while eval(&s.condition, shell)? == 0 {
-                last = eval(&s.body, shell)?;
+            while eval_checked(&s.condition, shell)? == 0 {
+                last = eval_checked(&s.body, shell)?;
             }
             last
         }
@@ -56,8 +64,8 @@ pub fn eval(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
             let vars = expand_wordlist(&s.wordlist, shell)?;
             let mut last = 0;
             for v in vars {
-                shell.set_var(&s.var, &v);
-                last = eval(&s.body, shell)?;
+                shell.set_var(&s.var, &v)?;
+                last = eval_checked(&s.body, shell)?;
                 if !shell.running {
                     break;
                 }
@@ -99,11 +107,18 @@ fn expand_target(raw: &str, shell: &Shell) -> Result<String, ShellError> {
 
 fn open_input(raw: &str, shell: &Shell) -> Result<File, ShellError> {
     let path = expand_target(raw, shell)?;
-    File::open(&path).map_err(|e| ShellError::eval(format!("{}: {}", path, e)))
+    let authorized = shell.policy.authorize_read_target(&path)?;
+    File::open(&authorized)
+        .map_err(|e| ShellError::eval(format!("{}: {}", authorized.display(), e)))
 }
 
 fn open_output(raw: &str, append: bool, shell: &Shell) -> Result<File, ShellError> {
     let path = expand_target(raw, shell)?;
+    let authorized = shell.policy.authorize_write_target(&path)?;
+    open_output_path(&authorized, append)
+}
+
+fn open_output_path(path: &Path, append: bool) -> Result<File, ShellError> {
     let mut opts = File::options();
     opts.write(true);
     if append {
@@ -112,8 +127,8 @@ fn open_output(raw: &str, append: bool, shell: &Shell) -> Result<File, ShellErro
         opts.truncate(true);
     }
     opts.create(true);
-    opts.open(&path)
-        .map_err(|e| ShellError::eval(format!("{}: {}", path, e)))
+    opts.open(path)
+        .map_err(|e| ShellError::eval(format!("{}: {}", path.display(), e)))
 }
 
 fn configure_redirections(
@@ -156,14 +171,14 @@ fn spawn_child(
     Ok(child)
 }
 
-fn build_process(name: &str, argv: &[String], shell: &Shell) -> ProcessCommand {
-    let mut process = ProcessCommand::new(name);
-    if let Some(args) = argv.get(1..) {
+fn build_process(command: &AuthorizedCommand, shell: &Shell) -> ProcessCommand {
+    let mut process = ProcessCommand::new(command.executable());
+    if let Some(args) = command.argv().get(1..) {
         process.args(args);
     }
     process.env_clear();
-    for (k, v) in &shell.variables {
-        process.env(k, v);
+    for (name, value) in shell.process_env() {
+        process.env(name, value);
     }
     process
 }
@@ -186,7 +201,9 @@ fn eval_background(body: &AstNode, shell: &mut Shell) -> Result<i32, ShellError>
                     shell.last_status = status;
                     return Ok(status);
                 }
-                return launch_background(&name, &argv, command, shell);
+                let os_argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+                let authorized = shell.policy.authorize_os_argv(&os_argv)?;
+                return launch_background(&authorized, &argv, command, shell);
             }
             Err(ShellError::eval(
                 "redirection on builtins not yet implemented",
@@ -200,14 +217,13 @@ fn eval_background(body: &AstNode, shell: &mut Shell) -> Result<i32, ShellError>
             {
                 apply_assignments(&cmd.env_assigns, shell)?;
                 let argv = expand_argv(cmd, shell)?;
-                let name = match argv.first() {
-                    Some(n) => n.clone(),
-                    None => {
-                        shell.last_status = 0;
-                        return Ok(0);
-                    }
-                };
-                return launch_background(&name, &argv, cmd, shell);
+                if argv.first().is_none() {
+                    shell.last_status = 0;
+                    return Ok(0);
+                }
+                let os_argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+                let authorized = shell.policy.authorize_os_argv(&os_argv)?;
+                return launch_background(&authorized, &argv, cmd, shell);
             }
             Err(ShellError::eval("background of pipeline not yet supported"))
         }
@@ -218,12 +234,12 @@ fn eval_background(body: &AstNode, shell: &mut Shell) -> Result<i32, ShellError>
 }
 
 fn launch_background(
-    name: &str,
+    authorized: &AuthorizedCommand,
     argv: &[String],
     cmd: &Command,
     shell: &mut Shell,
 ) -> Result<i32, ShellError> {
-    let mut process = build_process(name, argv, shell);
+    let mut process = build_process(authorized, shell);
     let heredoc = configure_redirections(&mut process, cmd, shell)?;
     let child = spawn_child(&mut process, heredoc)?;
     let pid = child.id();
@@ -254,21 +270,32 @@ fn run_builtin_with_redirection(
     ))
 }
 
-fn apply_assignments(env_assigns: &[String], shell: &mut Shell) -> Result<(), ShellError> {
+fn expand_assignments(
+    env_assigns: &[String],
+    shell: &Shell,
+) -> Result<Vec<(String, String)>, ShellError> {
+    let mut pairs = Vec::with_capacity(env_assigns.len());
     for raw in env_assigns {
-        let eq = match raw.find('=') {
-            Some(i) => i,
-            None => continue,
-        };
-        let Some(name) = raw.get(..eq) else {
-            continue;
-        };
-        let Some(value_text) = raw.get(eq + 1..) else {
+        let Some((name, value_text)) = raw.split_once('=') else {
             continue;
         };
         let fields = expand_word(value_text, shell)?;
         let value = fields.join(" ");
-        shell.set_var(name, &value);
+        pairs.push((name.to_string(), value));
+    }
+    Ok(pairs)
+}
+
+fn validate_assignments(env_assigns: &[String], shell: &Shell) -> Result<(), ShellError> {
+    for (name, value) in expand_assignments(env_assigns, shell)? {
+        shell.policy.check_env_set(&name, &value)?;
+    }
+    Ok(())
+}
+
+fn apply_assignments(env_assigns: &[String], shell: &mut Shell) -> Result<(), ShellError> {
+    for (name, value) in expand_assignments(env_assigns, shell)? {
+        shell.set_var(&name, &value)?;
     }
     Ok(())
 }
@@ -285,6 +312,15 @@ fn eval_command(cmd: &Command, shell: &mut Shell) -> Result<i32, ShellError> {
     let name = match argv.first() {
         Some(n) => n.clone(),
         None => {
+            if let Some(src) = &cmd.infile {
+                open_input(src, shell)?;
+            }
+            if let Some(dst) = &cmd.outfile {
+                open_output(dst, cmd.append_out, shell)?;
+            }
+            if cmd.heredoc_delim.is_some() {
+                shell.pending_heredocs.pop_front();
+            }
             shell.last_status = 0;
             return Ok(0);
         }
@@ -294,7 +330,9 @@ fn eval_command(cmd: &Command, shell: &mut Shell) -> Result<i32, ShellError> {
         return run_builtin_with_redirection(&name, &argv, cmd, shell);
     }
 
-    let mut process = build_process(&name, &argv, shell);
+    let os_argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    let authorized = shell.policy.authorize_os_argv(&os_argv)?;
+    let mut process = build_process(&authorized, shell);
     let heredoc = configure_redirections(&mut process, cmd, shell)?;
     let mut child = spawn_child(&mut process, heredoc)?;
     let status = child
@@ -306,39 +344,34 @@ fn eval_command(cmd: &Command, shell: &mut Shell) -> Result<i32, ShellError> {
 }
 
 fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellError> {
-    let mut argvs: Vec<Vec<String>> = Vec::new();
-    let mut cmds: Vec<&crate::ast::Command> = Vec::new();
+    let mut authorized_commands: Vec<(AuthorizedCommand, &Command, Vec<String>)> = Vec::new();
     for (pos, cmd) in pipeline.commands.iter().enumerate() {
         if cmd.heredoc_delim.is_some() && pos > 0 {
             return Err(ShellError::eval(
                 "heredoc on non-first pipeline command is not supported",
             ));
         }
+        validate_assignments(&cmd.env_assigns, shell)?;
         let argv = expand_argv(cmd, shell)?;
         if let Some(name) = argv.first() {
             if is_builtin_name(name) {
                 return Err(ShellError::eval("builtins in pipelines not yet supported"));
             }
-            cmds.push(cmd);
-            argvs.push(argv);
+            let os_argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            let authorized = shell.policy.authorize_os_argv(&os_argv)?;
+            authorized_commands.push((authorized, cmd, argv));
         }
     }
 
-    let n = argvs.len();
+    let n = authorized_commands.len();
     if n == 0 {
         return Ok(0);
     }
     if n == 1 {
-        let Some(argv) = argvs.first() else {
+        let Some((authorized, cmd, _)) = authorized_commands.first() else {
             return Ok(0);
         };
-        let Some(name) = argv.first() else {
-            return Ok(0);
-        };
-        let Some(cmd) = cmds.first() else {
-            return Ok(0);
-        };
-        let mut process = build_process(name, argv, shell);
+        let mut process = build_process(authorized, shell);
         let heredoc = configure_redirections(&mut process, cmd, shell)?;
         let mut child = spawn_child(&mut process, heredoc)?;
         let status = child
@@ -350,11 +383,8 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
     }
 
     let mut processes: Vec<(ProcessCommand, Option<String>)> = Vec::with_capacity(n);
-    for (argv, cmd) in argvs.iter().zip(cmds.iter()) {
-        let Some(name) = argv.first() else {
-            continue;
-        };
-        let mut process = build_process(name, argv, shell);
+    for (authorized, cmd, _) in &authorized_commands {
+        let mut process = build_process(authorized, shell);
         let heredoc = configure_redirections(&mut process, cmd, shell)?;
         processes.push((process, heredoc));
     }

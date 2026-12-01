@@ -14,6 +14,9 @@ pub enum ShellError {
     Eval {
         message: String,
     },
+    Policy {
+        message: String,
+    },
 }
 
 impl ShellError {
@@ -36,6 +39,12 @@ impl ShellError {
             message: message.into(),
         }
     }
+
+    pub fn policy(message: impl Into<String>) -> Self {
+        ShellError::Policy {
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for ShellError {
@@ -49,6 +58,7 @@ impl fmt::Display for ShellError {
                 None => write!(f, "shell: parse error: {}", message),
             },
             ShellError::Eval { message } => write!(f, "shell: {}", message),
+            ShellError::Policy { message } => write!(f, "shell: policy: {}", message),
         }
     }
 }

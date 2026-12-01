@@ -65,8 +65,8 @@ fn command_substitute(inner: &str, shell: &Shell) -> Result<String, ShellError> 
         .map_err(|e| ShellError::eval(format!("command substitution: {}", e)))?;
     let mut cmd = std::process::Command::new(exe);
     cmd.env_clear();
-    for (k, v) in &shell.variables {
-        cmd.env(k, v);
+    for (name, value) in shell.process_env() {
+        cmd.env(name, value);
     }
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
@@ -585,8 +585,7 @@ fn split_top_commas(inner: &str) -> Vec<String> {
 }
 
 fn split_once_dots(s: &str) -> Option<(&str, &str)> {
-    let idx = s.find("..")?;
-    Some((&s[..idx], &s[idx + 2..]))
+    s.split_once("..")
 }
 
 fn expand_range(first: &str, last: &str) -> Option<Vec<String>> {

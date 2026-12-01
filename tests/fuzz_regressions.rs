@@ -5,10 +5,10 @@
     clippy::panic
 )]
 
-use vaultsh::expansion::expand_word;
-use vaultsh::lexer::tokenize;
-use vaultsh::parser::parse;
-use vaultsh::shell::Shell;
+use eazyshell::expansion::expand_word;
+use eazyshell::lexer::tokenize;
+use eazyshell::parser::parse;
+use eazyshell::shell::Shell;
 
 fn generated_corpus(seed: u64, iterations: usize) -> Vec<String> {
     let alphabet: Vec<char> =

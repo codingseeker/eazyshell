@@ -7,22 +7,28 @@
 
 use std::io::{self, BufRead, Write};
 
-use vaultsh::ast::AstNode;
-use vaultsh::error::ShellError;
-use vaultsh::executor;
-use vaultsh::lexer::tokenize;
-use vaultsh::parser;
-use vaultsh::shell::Shell;
+use eazyshell::ast::AstNode;
+use eazyshell::error::ShellError;
+use eazyshell::executor;
+use eazyshell::lexer::tokenize;
+use eazyshell::parser;
+use eazyshell::shell::Shell;
 
 fn main() {
     let stdin = io::stdin();
     let mut input = stdin.lock();
 
-    let mut shell = Shell::new();
+    let mut shell = match Shell::from_environment() {
+        Ok(shell) => shell,
+        Err(error) => {
+            eprintln!("{}", error);
+            std::process::exit(1);
+        }
+    };
 
     loop {
         shell.reap_jobs();
-        eprint!("vaultsh> ");
+        eprint!("eazyshell> ");
         if io::stderr().flush().is_err() {
             break;
         }
@@ -138,6 +144,7 @@ fn read_heredoc_body(delim: &str, input: &mut dyn BufRead) -> Result<String, She
 fn run_line(line: &str, input: &mut dyn BufRead, shell: &mut Shell) -> Result<i32, ShellError> {
     let tokens = tokenize(line)?;
     let ast = parser::parse(&tokens)?;
+    shell.policy.check_ast(&ast)?;
     collect_heredocs(&ast, input, shell)?;
     executor::eval(&ast, shell)
 }

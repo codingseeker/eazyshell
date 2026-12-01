@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
 use std::process::Child;
 
+use crate::error::ShellError;
+use crate::policy::Policy;
+
 pub enum JobStatus {
     Running,
     Done(i32),
@@ -23,12 +26,28 @@ pub struct Shell {
     pub jobs: Vec<Job>,
     pub next_job_id: usize,
     pub last_bg_pid: Option<i32>,
+    pub policy: Policy,
 }
 
 impl Shell {
     pub fn new() -> Self {
+        Self::with_policy(Policy::strict())
+    }
+
+    pub fn from_environment() -> Result<Self, ShellError> {
+        let policy = Policy::from_environment()?;
+        Ok(Self::with_policy(policy))
+    }
+
+    pub fn with_policy(policy: Policy) -> Self {
+        let environment: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            })
+            .collect();
+        let variables = policy.sanitize_env(&environment);
         Shell {
-            variables: std::env::vars().collect(),
+            variables,
             aliases: Vec::new(),
             last_status: 0,
             oldpwd: None,
@@ -37,7 +56,12 @@ impl Shell {
             jobs: Vec::new(),
             next_job_id: 1,
             last_bg_pid: None,
+            policy,
         }
+    }
+
+    pub fn process_env(&self) -> Vec<(String, String)> {
+        self.policy.process_env(&self.variables)
     }
 
     pub fn add_job(&mut self, child: Child, cmdline: String) -> usize {
@@ -79,17 +103,20 @@ impl Shell {
             .map(|(_, v)| v.as_str())
     }
 
-    pub fn set_var(&mut self, name: &str, value: &str) {
+    pub fn set_var(&mut self, name: &str, value: &str) -> Result<(), ShellError> {
+        self.policy.check_env_set(name, value)?;
         match self.variables.iter_mut().find(|(n, _)| n == name) {
             Some((_, v)) => *v = value.to_string(),
             None => self.variables.push((name.to_string(), value.to_string())),
         }
+        Ok(())
     }
 
-    pub fn unset_var(&mut self, name: &str) -> bool {
+    pub fn unset_var(&mut self, name: &str) -> Result<bool, ShellError> {
+        self.policy.check_env_unset(name)?;
         let before = self.variables.len();
         self.variables.retain(|(n, _)| n != name);
-        self.variables.len() != before
+        Ok(self.variables.len() != before)
     }
 
     pub fn get_alias(&self, name: &str) -> Option<&str> {

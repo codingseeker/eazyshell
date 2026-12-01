@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut unstructured = Unstructured::new(input);
-    if let Ok(tokens) = Vec::<vaultsh::token::Token>::arbitrary(&mut unstructured) {
-        let _ = vaultsh::parser::parse(&tokens);
+    if let Ok(tokens) = Vec::<eazyshell::token::Token>::arbitrary(&mut unstructured) {
+        let _ = eazyshell::parser::parse(&tokens);
     }
 });

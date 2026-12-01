@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut unstructured = Unstructured::new(input);
-    if let Ok(node) = vaultsh::ast::AstNode::arbitrary(&mut unstructured) {
+    if let Ok(node) = eazyshell::ast::AstNode::arbitrary(&mut unstructured) {
         std::hint::black_box(&node);
     }
 });

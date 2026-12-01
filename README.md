@@ -1,13 +1,13 @@
-# vaultsh
+# eazyshell
 
-`vaultsh` is a zero-trust, kernel-sandboxed, forensically auditable restricted shell written in Rust.
+`eazyshell` is a zero-trust, kernel-sandboxed, forensically auditable restricted shell written in Rust.
 
-The project is being built in milestones. Milestone 0 establishes the hardened foundation: a rebranded library/binary crate, a no-panic lint policy, structured fuzzing, and supply-chain checks in CI.
+The project is being built in milestones. Milestone 0 establishes the hardened foundation: a library/binary crate, a no-panic lint policy, structured fuzzing, and supply-chain checks in CI.
 
 ## Current Architecture
 
 ```text
-vaultsh/
+eazyshell/
 ├── src/
 │   ├── lib.rs
 │   ├── main.rs
@@ -87,8 +87,8 @@ Requirements:
 Clone the repository:
 
 ```bash
-git clone git@github.com:codingseeker/vaultsh.git
-cd vaultsh
+git clone git@github.com:codingseeker/eazyshell.git
+cd eazyshell
 ```
 
 Build with the committed lockfile:

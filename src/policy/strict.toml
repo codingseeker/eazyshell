@@ -1,0 +1,65 @@
+name = "strict"
+
+[ast]
+forbid_command_substitution = true
+forbid_parameter_modifiers = true
+forbid_backticks = true
+forbid_subshells = true
+forbid_output_redirection = true
+forbid_input_redirection = true
+forbid_loops = true
+forbid_background = false
+max_depth = 32
+max_nodes = 2048
+max_argv = 128
+max_word_len = 4096
+
+[exec]
+allow_all = false
+deny_args = []
+deny_arg_prefixes = []
+
+[[exec.allow]]
+path = "/bin/echo"
+check_paths = false
+
+[[exec.allow]]
+path = "/usr/bin/echo"
+check_paths = false
+
+[[exec.allow]]
+path = "/bin/cat"
+check_paths = true
+
+[[exec.allow]]
+path = "/usr/bin/cat"
+check_paths = true
+
+[[exec.allow]]
+path = "/bin/true"
+check_paths = false
+
+[[exec.allow]]
+path = "/usr/bin/true"
+check_paths = false
+
+[[exec.allow]]
+path = "/bin/false"
+check_paths = false
+
+[[exec.allow]]
+path = "/usr/bin/false"
+check_paths = false
+
+[env]
+path = "/usr/local/bin:/usr/bin:/bin"
+allow = ["HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "EAZYSHELL_PROFILE", "EAZYSHELL_POLICY"]
+deny = ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GCONV_PATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "IFS", "CDPATH", "EAZYSHELL_PROFILE", "EAZYSHELL_POLICY"]
+strip_prefixes = ["LD_", "GCONV_"]
+allow_path_mutation = false
+
+[paths]
+allow_all_reads = false
+allow_all_writes = false
+read_prefixes = []
+write_prefixes = []

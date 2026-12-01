@@ -1,0 +1,34 @@
+name = "permissive"
+
+[ast]
+forbid_command_substitution = false
+forbid_parameter_modifiers = false
+forbid_backticks = false
+forbid_subshells = false
+forbid_output_redirection = false
+forbid_input_redirection = false
+forbid_loops = false
+forbid_background = false
+max_depth = 64
+max_nodes = 100000
+max_argv = 8192
+max_word_len = 65536
+
+[exec]
+allow_all = true
+deny_args = []
+deny_arg_prefixes = []
+
+[env]
+allow_all = true
+path = "/usr/local/bin:/usr/bin:/bin"
+allow = ["HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "EAZYSHELL_PROFILE", "EAZYSHELL_POLICY"]
+deny = ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GCONV_PATH", "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "IFS", "CDPATH", "EAZYSHELL_PROFILE", "EAZYSHELL_POLICY"]
+strip_prefixes = ["LD_", "GCONV_"]
+allow_path_mutation = false
+
+[paths]
+allow_all_reads = true
+allow_all_writes = true
+read_prefixes = []
+write_prefixes = []

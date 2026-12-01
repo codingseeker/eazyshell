@@ -17,7 +17,8 @@ fn must<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
 
 fn run_shell(input: &str) -> String {
     let mut child = must(
-        Command::new(env!("CARGO_BIN_EXE_vaultsh"))
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env("EAZYSHELL_PROFILE", "permissive")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -35,7 +36,8 @@ fn run_shell(input: &str) -> String {
 
 fn shell_exit_code(input: &str) -> i32 {
     let mut child = must(
-        Command::new(env!("CARGO_BIN_EXE_vaultsh"))
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env("EAZYSHELL_PROFILE", "permissive")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -126,31 +128,31 @@ fn exit_sets_last_status() {
 
 #[test]
 fn output_redirection_to_file() {
-    std::fs::remove_file("/tmp/vaultsh_out_test.txt").ok();
-    let script = "/bin/echo redirected > /tmp/vaultsh_out_test.txt\nexit\n";
+    std::fs::remove_file("/tmp/eazyshell_out_test.txt").ok();
+    let script = "/bin/echo redirected > /tmp/eazyshell_out_test.txt\nexit\n";
     run_shell(script);
-    let content = must(std::fs::read_to_string("/tmp/vaultsh_out_test.txt"));
+    let content = must(std::fs::read_to_string("/tmp/eazyshell_out_test.txt"));
     assert!(content.contains("redirected"), "file was: {:?}", content);
-    std::fs::remove_file("/tmp/vaultsh_out_test.txt").ok();
+    std::fs::remove_file("/tmp/eazyshell_out_test.txt").ok();
 }
 
 #[test]
 fn append_redirection() {
-    std::fs::remove_file("/tmp/vaultsh_append_test.txt").ok();
-    let script = "/bin/echo one >> /tmp/vaultsh_append_test.txt\n/bin/echo two >> /tmp/vaultsh_append_test.txt\nexit\n";
+    std::fs::remove_file("/tmp/eazyshell_append_test.txt").ok();
+    let script = "/bin/echo one >> /tmp/eazyshell_append_test.txt\n/bin/echo two >> /tmp/eazyshell_append_test.txt\nexit\n";
     run_shell(script);
-    let content = must(std::fs::read_to_string("/tmp/vaultsh_append_test.txt"));
+    let content = must(std::fs::read_to_string("/tmp/eazyshell_append_test.txt"));
     assert!(content.contains("one"), "file was: {:?}", content);
     assert!(content.contains("two"), "file was: {:?}", content);
-    std::fs::remove_file("/tmp/vaultsh_append_test.txt").ok();
+    std::fs::remove_file("/tmp/eazyshell_append_test.txt").ok();
 }
 
 #[test]
 fn input_redirection_from_file() {
-    must(std::fs::write("/tmp/vaultsh_in_test.txt", "from-file\n"));
-    let out = run_shell("/bin/cat < /tmp/vaultsh_in_test.txt\nexit\n");
+    must(std::fs::write("/tmp/eazyshell_in_test.txt", "from-file\n"));
+    let out = run_shell("/bin/cat < /tmp/eazyshell_in_test.txt\nexit\n");
     assert!(out.contains("from-file"), "output was: {:?}", out);
-    std::fs::remove_file("/tmp/vaultsh_in_test.txt").ok();
+    std::fs::remove_file("/tmp/eazyshell_in_test.txt").ok();
 }
 
 #[test]
@@ -170,7 +172,8 @@ fn heredoc_on_first_pipeline_command_feeds_stdin() {
 fn heredoc_on_non_first_pipeline_command_is_rejected() {
     use std::process::Stdio;
     let mut child = must(
-        Command::new(env!("CARGO_BIN_EXE_vaultsh"))
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env("EAZYSHELL_PROFILE", "permissive")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -217,15 +220,15 @@ fn quoted_variable_keeps_spaces() {
 
 #[test]
 fn glob_matches_files() {
-    must(std::fs::write("/tmp/vaultsh_globA.txt", "x"));
-    must(std::fs::write("/tmp/vaultsh_globB.txt", "x"));
-    std::fs::remove_file("/tmp/vaultsh_globC.txt").ok();
-    let script = "/bin/echo /tmp/vaultsh_glob*.txt\nexit\n";
+    must(std::fs::write("/tmp/eazyshell_globA.txt", "x"));
+    must(std::fs::write("/tmp/eazyshell_globB.txt", "x"));
+    std::fs::remove_file("/tmp/eazyshell_globC.txt").ok();
+    let script = "/bin/echo /tmp/eazyshell_glob*.txt\nexit\n";
     let out = run_shell(script);
-    assert!(out.contains("vaultsh_globA.txt"), "output was: {:?}", out);
-    assert!(out.contains("vaultsh_globB.txt"), "output was: {:?}", out);
-    std::fs::remove_file("/tmp/vaultsh_globA.txt").ok();
-    std::fs::remove_file("/tmp/vaultsh_globB.txt").ok();
+    assert!(out.contains("eazyshell_globA.txt"), "output was: {:?}", out);
+    assert!(out.contains("eazyshell_globB.txt"), "output was: {:?}", out);
+    std::fs::remove_file("/tmp/eazyshell_globA.txt").ok();
+    std::fs::remove_file("/tmp/eazyshell_globB.txt").ok();
 }
 
 #[test]
@@ -508,4 +511,57 @@ fn fg_with_no_jobs_errors_gracefully() {
 fn background_job_with_failed_command_is_reaped() {
     let out = run_shell("/bin/false &\n/bin/sleep 0.3\njobs\nexit\n");
     assert!(out.contains("Done(1)"), "output was: {:?}", out);
+}
+
+fn run_strict_shell(input: &str) -> std::process::Output {
+    let mut child = must(
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env_remove("EAZYSHELL_PROFILE")
+            .env_remove("EAZYSHELL_POLICY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
+
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!();
+    };
+    must(stdin.write_all(input.as_bytes()));
+    must(child.wait_with_output())
+}
+
+#[test]
+fn strict_profile_blocks_milestone_1_attack_vectors() {
+    std::fs::remove_file("/tmp/eazyshell_strict_short_cmd.txt").ok();
+    let script = concat!(
+        "echo \"$(bash 1>&2)\"\n",
+        "/usr/bin/p?ng\n",
+        "cat$u /etc$u/passwd$u\n",
+        "echo ${PATH:0:1}\n",
+        "> /tmp/eazyshell_strict_short_cmd.txt\n",
+        "PATH=/tmp /bin/echo nope\n",
+        "exit\n",
+    );
+    let output = run_strict_shell(script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("nope"), "stdout was: {:?}", stdout);
+    assert!(stderr.contains("shell: policy:"), "stderr was: {:?}", stderr);
+    assert!(!std::path::Path::new("/tmp/eazyshell_strict_short_cmd.txt").exists());
+}
+
+#[test]
+fn unknown_profile_fails_closed_at_startup() {
+    let output = must(
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env("EAZYSHELL_PROFILE", "unknown")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown profile"), "stderr was: {:?}", stderr);
 }
