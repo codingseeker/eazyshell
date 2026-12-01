@@ -32,7 +32,7 @@ pub fn run_builtin(name: &str, args: &[String], shell: &mut Shell) -> i32 {
         "fg" => do_fg(args, shell),
         "bg" => do_bg(args, shell),
         _ => {
-            eprintln!("eazyshell: {}: not a builtin", name);
+            eprintln!("vaultsh: {}: not a builtin", name);
             1
         }
     }
@@ -94,7 +94,7 @@ fn do_fg(args: &[String], shell: &mut Shell) -> i32 {
     let idx = match select_job_index(shell, spec) {
         Some(i) => i,
         None => {
-            eprintln!("eazyshell: fg: no such job");
+            eprintln!("vaultsh: fg: no such job");
             return 1;
         }
     };
@@ -107,7 +107,7 @@ fn do_fg(args: &[String], shell: &mut Shell) -> i32 {
             code
         }
         Err(e) => {
-            eprintln!("eazyshell: fg: {}", e);
+            eprintln!("vaultsh: fg: {}", e);
             1
         }
     }
@@ -119,18 +119,21 @@ fn do_bg(args: &[String], shell: &mut Shell) -> i32 {
     let idx = match select_job_index(shell, spec) {
         Some(i) => i,
         None => {
-            eprintln!("eazyshell: bg: no such job");
+            eprintln!("vaultsh: bg: no such job");
             return 1;
         }
     };
-    let job = &shell.jobs[idx];
+    let Some(job) = shell.jobs.get(idx) else {
+        eprintln!("vaultsh: bg: no such job");
+        return 1;
+    };
     match job.status {
         crate::shell::JobStatus::Running => {
             eprintln!("[{}] {} already running", job.id, job.cmdline);
             0
         }
         crate::shell::JobStatus::Done(_) => {
-            eprintln!("eazyshell: bg: resumed stopped jobs not supported in safe std");
+            eprintln!("vaultsh: bg: resumed stopped jobs not supported in safe std");
             1
         }
     }
@@ -156,7 +159,7 @@ fn do_cd(args: &[String], shell: &mut Shell) -> i32 {
     let dir = match target {
         Some(d) => d,
         None => {
-            eprintln!("eazyshell: cd: no directory given");
+            eprintln!("vaultsh: cd: no directory given");
             return 1;
         }
     };
@@ -164,7 +167,7 @@ fn do_cd(args: &[String], shell: &mut Shell) -> i32 {
     let current = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
-            eprintln!("eazyshell: cd: {}", e);
+            eprintln!("vaultsh: cd: {}", e);
             return 1;
         }
     };
@@ -175,7 +178,7 @@ fn do_cd(args: &[String], shell: &mut Shell) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("eazyshell: cd: {}: {}", dir, e);
+            eprintln!("vaultsh: cd: {}: {}", dir, e);
             1
         }
     }
@@ -188,7 +191,7 @@ fn do_pwd() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("eazyshell: pwd: {}", e);
+            eprintln!("vaultsh: pwd: {}", e);
             1
         }
     }
@@ -201,7 +204,7 @@ fn do_export(args: &[String], shell: &mut Shell) -> i32 {
         }
         return 0;
     }
-    for arg in &args[1..] {
+    for arg in args.get(1..).unwrap_or(&[]) {
         match arg.split_once('=') {
             Some((name, value)) => shell.set_var(name, value),
             None => shell.set_var(arg, ""),
@@ -211,7 +214,7 @@ fn do_export(args: &[String], shell: &mut Shell) -> i32 {
 }
 
 fn do_unset(args: &[String], shell: &mut Shell) -> i32 {
-    for arg in &args[1..] {
+    for arg in args.get(1..).unwrap_or(&[]) {
         shell.unset_var(arg);
     }
     0
@@ -224,7 +227,7 @@ fn do_echo(args: &[String]) -> i32 {
         newline = false;
         start = 2;
     }
-    for (i, arg) in args[start..].iter().enumerate() {
+    for (i, arg) in args.get(start..).unwrap_or(&[]).iter().enumerate() {
         if i > 0 {
             print!(" ");
         }
@@ -246,12 +249,12 @@ fn do_alias(args: &[String], shell: &mut Shell) -> i32 {
         }
         return 0;
     }
-    for arg in &args[1..] {
+    for arg in args.get(1..).unwrap_or(&[]) {
         match arg.split_once('=') {
             Some((name, value)) => shell.set_alias(name, value),
             None => match shell.get_alias(arg) {
                 Some(value) => println!("alias {}='{}'", arg, value),
-                None => eprintln!("eazyshell: alias: {}: not found", arg),
+                None => eprintln!("vaultsh: alias: {}: not found", arg),
             },
         }
     }

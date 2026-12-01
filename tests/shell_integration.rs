@@ -1,45 +1,53 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+fn must<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => unreachable!("unexpected test failure: {}", error),
+    }
+}
+
 fn run_shell(input: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eazyshell"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn eazyshell");
+    let mut child = must(
+        Command::new(env!("CARGO_BIN_EXE_vaultsh"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
 
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!();
+    };
+    must(stdin.write_all(input.as_bytes()));
 
-    let output = child.wait_with_output().expect("failed to wait on shell");
+    let output = must(child.wait_with_output());
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn shell_exit_code(input: &str) -> i32 {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eazyshell"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn eazyshell");
+    let mut child = must(
+        Command::new(env!("CARGO_BIN_EXE_vaultsh"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
 
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!();
+    };
+    must(stdin.write_all(input.as_bytes()));
 
-    child
-        .wait()
-        .expect("failed to wait on shell")
-        .code()
-        .unwrap_or(-1)
+    must(child.wait()).code().unwrap_or(-1)
 }
 
 #[test]
@@ -118,31 +126,31 @@ fn exit_sets_last_status() {
 
 #[test]
 fn output_redirection_to_file() {
-    std::fs::remove_file("/tmp/eazyshell_out_test.txt").ok();
-    let script = "/bin/echo redirected > /tmp/eazyshell_out_test.txt\nexit\n";
+    std::fs::remove_file("/tmp/vaultsh_out_test.txt").ok();
+    let script = "/bin/echo redirected > /tmp/vaultsh_out_test.txt\nexit\n";
     run_shell(script);
-    let content = std::fs::read_to_string("/tmp/eazyshell_out_test.txt").unwrap();
+    let content = must(std::fs::read_to_string("/tmp/vaultsh_out_test.txt"));
     assert!(content.contains("redirected"), "file was: {:?}", content);
-    std::fs::remove_file("/tmp/eazyshell_out_test.txt").ok();
+    std::fs::remove_file("/tmp/vaultsh_out_test.txt").ok();
 }
 
 #[test]
 fn append_redirection() {
-    std::fs::remove_file("/tmp/eazyshell_append_test.txt").ok();
-    let script = "/bin/echo one >> /tmp/eazyshell_append_test.txt\n/bin/echo two >> /tmp/eazyshell_append_test.txt\nexit\n";
+    std::fs::remove_file("/tmp/vaultsh_append_test.txt").ok();
+    let script = "/bin/echo one >> /tmp/vaultsh_append_test.txt\n/bin/echo two >> /tmp/vaultsh_append_test.txt\nexit\n";
     run_shell(script);
-    let content = std::fs::read_to_string("/tmp/eazyshell_append_test.txt").unwrap();
+    let content = must(std::fs::read_to_string("/tmp/vaultsh_append_test.txt"));
     assert!(content.contains("one"), "file was: {:?}", content);
     assert!(content.contains("two"), "file was: {:?}", content);
-    std::fs::remove_file("/tmp/eazyshell_append_test.txt").ok();
+    std::fs::remove_file("/tmp/vaultsh_append_test.txt").ok();
 }
 
 #[test]
 fn input_redirection_from_file() {
-    std::fs::write("/tmp/eazyshell_in_test.txt", "from-file\n").unwrap();
-    let out = run_shell("/bin/cat < /tmp/eazyshell_in_test.txt\nexit\n");
+    must(std::fs::write("/tmp/vaultsh_in_test.txt", "from-file\n"));
+    let out = run_shell("/bin/cat < /tmp/vaultsh_in_test.txt\nexit\n");
     assert!(out.contains("from-file"), "output was: {:?}", out);
-    std::fs::remove_file("/tmp/eazyshell_in_test.txt").ok();
+    std::fs::remove_file("/tmp/vaultsh_in_test.txt").ok();
 }
 
 #[test]
@@ -161,19 +169,18 @@ fn heredoc_on_first_pipeline_command_feeds_stdin() {
 #[test]
 fn heredoc_on_non_first_pipeline_command_is_rejected() {
     use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eazyshell"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn eazyshell");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"/bin/echo hi | /bin/cat << EOF\nbody\nEOF\nexit\n")
-        .unwrap();
-    let output = child.wait_with_output().expect("failed to wait on shell");
+    let mut child = must(
+        Command::new(env!("CARGO_BIN_EXE_vaultsh"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!();
+    };
+    must(stdin.write_all(b"/bin/echo hi | /bin/cat << EOF\nbody\nEOF\nexit\n"));
+    let output = must(child.wait_with_output());
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(
         err.contains("heredoc on non-first pipeline command is not supported"),
@@ -210,15 +217,15 @@ fn quoted_variable_keeps_spaces() {
 
 #[test]
 fn glob_matches_files() {
-    std::fs::write("/tmp/eazyshell_globA.txt", "x").unwrap();
-    std::fs::write("/tmp/eazyshell_globB.txt", "x").unwrap();
-    std::fs::remove_file("/tmp/eazyshell_globC.txt").ok();
-    let script = "/bin/echo /tmp/eazyshell_glob*.txt\nexit\n";
+    must(std::fs::write("/tmp/vaultsh_globA.txt", "x"));
+    must(std::fs::write("/tmp/vaultsh_globB.txt", "x"));
+    std::fs::remove_file("/tmp/vaultsh_globC.txt").ok();
+    let script = "/bin/echo /tmp/vaultsh_glob*.txt\nexit\n";
     let out = run_shell(script);
-    assert!(out.contains("eazyshell_globA.txt"), "output was: {:?}", out);
-    assert!(out.contains("eazyshell_globB.txt"), "output was: {:?}", out);
-    std::fs::remove_file("/tmp/eazyshell_globA.txt").ok();
-    std::fs::remove_file("/tmp/eazyshell_globB.txt").ok();
+    assert!(out.contains("vaultsh_globA.txt"), "output was: {:?}", out);
+    assert!(out.contains("vaultsh_globB.txt"), "output was: {:?}", out);
+    std::fs::remove_file("/tmp/vaultsh_globA.txt").ok();
+    std::fs::remove_file("/tmp/vaultsh_globB.txt").ok();
 }
 
 #[test]

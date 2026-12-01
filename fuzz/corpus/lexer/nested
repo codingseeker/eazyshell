@@ -1,0 +1,1 @@
+echo $(echo $(echo nested)) ${PATH:-/bin} $((1 + 2)) {a,b}{1..3}

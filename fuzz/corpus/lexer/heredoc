@@ -1,0 +1,4 @@
+cat << EOF > /tmp/file
+one
+two
+EOF

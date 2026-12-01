@@ -1,19 +1,18 @@
-mod ast;
-mod builtins;
-mod error;
-mod executor;
-mod expansion;
-mod lexer;
-mod parser;
-mod shell;
-mod token;
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 use std::io::{self, BufRead, Write};
 
-use ast::AstNode;
-use error::ShellError;
-use lexer::tokenize;
-use shell::Shell;
+use vaultsh::ast::AstNode;
+use vaultsh::error::ShellError;
+use vaultsh::executor;
+use vaultsh::lexer::tokenize;
+use vaultsh::parser;
+use vaultsh::shell::Shell;
 
 fn main() {
     let stdin = io::stdin();
@@ -23,7 +22,7 @@ fn main() {
 
     loop {
         shell.reap_jobs();
-        eprint!("eazyshell> ");
+        eprint!("vaultsh> ");
         if io::stderr().flush().is_err() {
             break;
         }

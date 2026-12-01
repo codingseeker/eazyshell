@@ -1,0 +1,16 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+pub mod ast;
+pub mod builtins;
+pub mod error;
+pub mod executor;
+pub mod expansion;
+pub mod lexer;
+pub mod parser;
+pub mod shell;
+pub mod token;

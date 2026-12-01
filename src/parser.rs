@@ -3,7 +3,7 @@ use crate::error::ShellError;
 use crate::token::{Token, TokenType};
 
 const MAX_PIPE_CMDS: usize = 1024;
-const MAX_PARSE_DEPTH: usize = 256;
+const MAX_PARSE_DEPTH: usize = 64;
 
 struct Parser<'a> {
     tokens: &'a [Token],
@@ -160,9 +160,16 @@ fn expect_word(p: &mut Parser) -> Result<String, ShellError> {
 }
 
 fn parse_component(p: &mut Parser) -> Result<Option<AstNode>, ShellError> {
-    if p.depth > MAX_PARSE_DEPTH {
+    if p.depth >= MAX_PARSE_DEPTH {
         return Err(ShellError::parse("input nested too deeply", Some(p.near())));
     }
+    p.depth += 1;
+    let result = parse_component_inner(p);
+    p.depth -= 1;
+    result
+}
+
+fn parse_component_inner(p: &mut Parser) -> Result<Option<AstNode>, ShellError> {
     match p.peek_type() {
         Some(TokenType::GroupOpen) => Ok(Some(parse_group(p)?)),
         _ => {
@@ -409,9 +416,6 @@ fn parse_for(p: &mut Parser) -> Result<AstNode, ShellError> {
 }
 
 fn parse_group(p: &mut Parser) -> Result<AstNode, ShellError> {
-    if p.depth > MAX_PARSE_DEPTH {
-        return Err(ShellError::parse("input nested too deeply", Some(p.near())));
-    }
     p.advance();
 
     let body = parse_list_until(p, &[])?;
@@ -446,8 +450,12 @@ mod tests {
     use crate::lexer::tokenize;
 
     fn parse_ok(line: &str) -> AstNode {
-        let tokens = tokenize(line).expect("lexer error");
-        parse(&tokens).expect("parse error")
+        let tokens_result = tokenize(line);
+        assert!(tokens_result.is_ok(), "lexer error for {:?}", line);
+        let tokens = tokens_result.unwrap_or_default();
+        let ast_result = parse(&tokens);
+        assert!(ast_result.is_ok(), "parse error for {:?}", line);
+        ast_result.unwrap_or_else(|_| AstNode::command(Command::new()))
     }
 
     #[test]
@@ -459,7 +467,7 @@ mod tests {
                 assert!(command.infile.is_none());
                 assert!(command.outfile.is_none());
             }
-            other => panic!("expected command, got {:?}", other),
+            other => unreachable!("expected command, got {:?}", other),
         }
     }
 
@@ -470,7 +478,7 @@ mod tests {
             AstNode::Command { command } => {
                 assert_eq!(command.argv, vec!["echo", "$(( 1 + 2 ))"]);
             }
-            other => panic!("expected command, got {:?}", other),
+            other => unreachable!("expected command, got {:?}", other),
         }
     }
 
@@ -484,7 +492,7 @@ mod tests {
                 assert_eq!(command.outfile.as_deref(), Some("out"));
                 assert!(!command.append_out);
             }
-            other => panic!("expected command, got {:?}", other),
+            other => unreachable!("expected command, got {:?}", other),
         }
     }
 
@@ -496,7 +504,7 @@ mod tests {
                 assert_eq!(command.outfile.as_deref(), Some("log"));
                 assert!(command.append_out);
             }
-            other => panic!("expected command, got {:?}", other),
+            other => unreachable!("expected command, got {:?}", other),
         }
     }
 
@@ -507,7 +515,7 @@ mod tests {
             AstNode::Command { command } => {
                 assert_eq!(command.heredoc_delim.as_deref(), Some("EOF"));
             }
-            other => panic!("expected command, got {:?}", other),
+            other => unreachable!("expected command, got {:?}", other),
         }
     }
 
@@ -516,19 +524,27 @@ mod tests {
         let node = parse_ok("a | b | c");
         match node {
             AstNode::Pipeline { pipeline } => {
-                assert_eq!(pipeline.commands.len(), 3);
-                assert_eq!(pipeline.commands[0].argv, vec!["a"]);
-                assert_eq!(pipeline.commands[1].argv, vec!["b"]);
-                assert_eq!(pipeline.commands[2].argv, vec!["c"]);
+                let names: Vec<Vec<String>> =
+                    pipeline.commands.iter().map(|c| c.argv.clone()).collect();
+                assert_eq!(
+                    names,
+                    vec![
+                        vec!["a".to_string()],
+                        vec!["b".to_string()],
+                        vec!["c".to_string()]
+                    ]
+                );
             }
-            other => panic!("expected pipeline, got {:?}", other),
+            other => unreachable!("expected pipeline, got {:?}", other),
         }
     }
 
     #[test]
     fn empty_command_is_error() {
-        let toks = tokenize("|").unwrap();
-        assert!(parse(&toks).is_err());
+        let tokens_result = tokenize("|");
+        assert!(tokens_result.is_ok());
+        let tokens = tokens_result.unwrap_or_default();
+        assert!(parse(&tokens).is_err());
     }
 
     #[test]
@@ -563,7 +579,7 @@ mod tests {
                     })
                 );
             }
-            other => panic!("expected semicolon, got {:?}", other),
+            other => unreachable!("expected semicolon, got {:?}", other),
         }
     }
 
@@ -584,25 +600,29 @@ mod tests {
                         AstNode::Pipeline { pipeline } => {
                             assert_eq!(pipeline.commands.len(), 2);
                         }
-                        other => panic!("expected pipeline in group, got {:?}", other),
+                        other => unreachable!("expected pipeline in group, got {:?}", other),
                     },
-                    other => panic!("expected group, got {:?}", other),
+                    other => unreachable!("expected group, got {:?}", other),
                 }
             }
-            other => panic!("expected and, got {:?}", other),
+            other => unreachable!("expected and, got {:?}", other),
         }
     }
 
     #[test]
     fn trailing_operator_produces_error() {
-        let toks = tokenize("a &&").unwrap();
-        assert!(parse(&toks).is_err());
+        let tokens_result = tokenize("a &&");
+        assert!(tokens_result.is_ok());
+        let tokens = tokens_result.unwrap_or_default();
+        assert!(parse(&tokens).is_err());
     }
 
     #[test]
     fn pipe_missing_rhs_is_error() {
-        let toks = tokenize("a |").unwrap();
-        assert!(parse(&toks).is_err());
+        let tokens_result = tokenize("a |");
+        assert!(tokens_result.is_ok());
+        let tokens = tokens_result.unwrap_or_default();
+        assert!(parse(&tokens).is_err());
     }
 
     #[test]
@@ -625,7 +645,7 @@ mod tests {
                     })
                 );
             }
-            other => panic!("expected semicolon, got {:?}", other),
+            other => unreachable!("expected semicolon, got {:?}", other),
         }
     }
 }

@@ -1,12 +1,15 @@
-# eazyshell
+# vaultsh
 
-A lightweight Unix shell written in Rust, built from scratch to explore shell internals, parsing, process execution, command expansion, and Unix system programming.
+`vaultsh` is a zero-trust, kernel-sandboxed, forensically auditable restricted shell written in Rust.
+
+The project is being built in milestones. Milestone 0 establishes the hardened foundation: a rebranded library/binary crate, a no-panic lint policy, structured fuzzing, and supply-chain checks in CI.
 
 ## Current Architecture
 
 ```text
-eazyshell/
+vaultsh/
 ├── src/
+│   ├── lib.rs
 │   ├── main.rs
 │   ├── shell.rs
 │   ├── lexer.rs
@@ -17,32 +20,34 @@ eazyshell/
 │   ├── builtins.rs
 │   ├── executor.rs
 │   └── error.rs
+├── fuzz/
+│   ├── Cargo.toml
+│   ├── fuzz_targets/
+│   └── corpus/
 ├── tests/
-│   └── shell_integration.rs
+│   ├── shell_integration.rs
+│   └── fuzz_regressions.rs
+├── .github/workflows/ci.yml
 ├── Cargo.toml
 └── README.md
 ```
 
 ## Features
 
-* Interactive shell
+* Interactive restricted shell
 * Command parsing and tokenization
-* Abstract Syntax Tree (AST)
-* Command execution
-* Pipelines
-* Input/output redirection
-* Environment variable expansion
-* Command expansion
-* Brace expansion
-* Globbing
+* Abstract syntax tree
+* Pipelines and redirections
+* Environment, command, brace, glob, and arithmetic expansion
 * Built-in commands
 * Control-flow parsing
-* Subshell support
-* Integration tests
+* Subshell groups and background jobs
+* Library API exposing lexer, parser, AST, expansion, and executor
+* Structure-aware fuzzing for lexer, parser, and AST
+* No-panic lint policy for library and binary crates
+* Locked builds, dependency audit, and OSV scanning in CI
 
 ## Architecture
-
-The shell follows a pipeline-based architecture:
 
 ```text
 Input
@@ -69,7 +74,7 @@ Executor
 Unix Processes
 ```
 
-Each stage has a focused responsibility, keeping parsing, expansion, execution, and shell state separated.
+The library crate exposes each stage independently so policy gates and sandbox layers can be inserted between parsing, expansion, and execution.
 
 ## Build
 
@@ -82,71 +87,77 @@ Requirements:
 Clone the repository:
 
 ```bash
-git clone git@github.com:codingseeker/eazyshell.git
-cd eazyshell
+git clone git@github.com:codingseeker/vaultsh.git
+cd vaultsh
 ```
 
-Build:
+Build with the committed lockfile:
 
 ```bash
-cargo build
+cargo build --locked
 ```
 
 Run:
 
 ```bash
-cargo run
+cargo run --locked
 ```
 
 For an optimized build:
 
 ```bash
-cargo build --release
+cargo build --locked --release
 ```
 
 ## Testing
 
-Run the complete test suite:
+Run the test suite:
 
 ```bash
-cargo test
+cargo test --locked --all-features
 ```
 
-Run tests with output:
+Run Clippy with the repository lint policy:
 
 ```bash
-cargo test -- --nocapture
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-Check the project without building an executable:
+Check formatting:
 
 ```bash
-cargo check
+cargo fmt --all -- --check
 ```
+
+## Fuzzing
+
+The fuzz workspace contains lexer, parser, AST, and token-stream targets.
+
+```bash
+cargo install cargo-fuzz --locked
+cargo +nightly fuzz run lexer
+cargo +nightly fuzz run parser
+cargo +nightly fuzz run ast
+cargo +nightly fuzz run tokens
+```
+
+Seed inputs live under `fuzz/corpus/`. Newly discovered crashes must be minimized and added to `tests/fuzz_regressions.rs`.
+
+## Supply Chain
+
+Every pull request runs:
+
+* `cargo build --locked`
+* `cargo test --locked`
+* `cargo clippy --locked`
+* `cargo audit`
+* `osv-scanner`
+* Short fuzzing runs for all targets
 
 ## Project Status
 
-eazyshell is an educational systems-programming project and is under active development.
-
-The current focus is improving correctness, shell semantics, error handling, process management, and test coverage rather than attempting to reproduce every feature of Bash.
-
-## Goals
-
-The project is intended to provide practical experience with:
-
-* Rust systems programming
-* Unix processes
-* File descriptors
-* Pipes
-* Process groups
-* Signals
-* Shell parsing
-* Recursive-descent parsers
-* AST-based execution
-* Command and parameter expansion
-* Error handling
-* Integration testing
+Milestone 0 foundation hardening is complete. The dual-stage policy engine, kernel sandbox, and OCSF telemetry milestones build on this base.
 
 ## License
 
-This project is for educational and experimental purposes.
+MIT OR Apache-2.0

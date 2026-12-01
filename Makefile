@@ -1,27 +1,40 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -g -Iinclude
-LDFLAGS = -lreadline -lhistory
+CARGO = cargo
+CARGO_FLAGS = --locked
 
-SRCDIR = src
-INCDIR = include
-OBJDIR = obj
+all:
+	$(CARGO) build $(CARGO_FLAGS)
 
-SOURCES = $(wildcard $(SRCDIR)/*.c)
-OBJECTS = $(SOURCES:$(SRCDIR)/%.c=$(OBJDIR)/%.o)
-TARGET = eazyshell
+release:
+	$(CARGO) build $(CARGO_FLAGS) --release
 
-all: $(TARGET)
+test:
+	$(CARGO) test $(CARGO_FLAGS) --all-features
 
-$(TARGET): $(OBJECTS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+clippy:
+	$(CARGO) clippy $(CARGO_FLAGS) --all-targets --all-features -- -D warnings
 
-$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJDIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+fmt:
+	$(CARGO) fmt --all
 
-$(OBJDIR):
-	mkdir -p $(OBJDIR)
+fmt-check:
+	$(CARGO) fmt --all -- --check
+
+audit:
+	cargo audit
+
+osv:
+	osv-scanner --lockfile=Cargo.lock
+
+fuzz:
+	cargo +nightly fuzz run lexer
+
+fuzz-all:
+	cargo +nightly fuzz run lexer -- -runs=1000
+	cargo +nightly fuzz run parser -- -runs=1000
+	cargo +nightly fuzz run ast -- -runs=1000
+	cargo +nightly fuzz run tokens -- -runs=1000
 
 clean:
-	rm -rf $(OBJDIR) $(TARGET)
+	$(CARGO) clean
 
-.PHONY: all clean
+.PHONY: all release test clippy fmt fmt-check audit osv fuzz fuzz-all clean

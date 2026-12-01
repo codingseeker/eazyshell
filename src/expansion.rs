@@ -4,6 +4,8 @@ use crate::error::ShellError;
 use crate::shell::Shell;
 
 const DEFAULT_IFS: &str = " \t\n";
+const MAX_ARITH_DEPTH: usize = 128;
+const MAX_BRACE_DEPTH: usize = 64;
 
 struct Expanded {
     text: String,
@@ -87,6 +89,22 @@ fn command_substitute(inner: &str, shell: &Shell) -> Result<String, ShellError> 
     Ok(trimmed.to_string())
 }
 
+fn char_at(chars: &[char], index: usize) -> Option<char> {
+    chars.get(index).copied()
+}
+
+fn text_range(chars: &[char], start: usize, end: usize) -> String {
+    chars
+        .get(start..end)
+        .map(|items| items.iter().collect())
+        .unwrap_or_default()
+}
+
+fn push_expanded(text: &mut String, quoted_out: &mut Vec<bool>, value: &str, in_dquote: bool) {
+    text.push_str(value);
+    quoted_out.extend(std::iter::repeat_n(in_dquote, value.len()));
+}
+
 fn expand_variant(raw: &str, shell: &Shell) -> Result<Expanded, ShellError> {
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
@@ -95,12 +113,17 @@ fn expand_variant(raw: &str, shell: &Shell) -> Result<Expanded, ShellError> {
     let mut i = 0usize;
 
     while i < n {
-        let c = chars[i];
+        let Some(c) = char_at(&chars, i) else {
+            break;
+        };
 
         if c == '\'' {
             i += 1;
-            while i < n && chars[i] != '\'' {
-                text.push(chars[i]);
+            while let Some(ch) = char_at(&chars, i) {
+                if ch == '\'' {
+                    break;
+                }
+                text.push(ch);
                 quoted.push(true);
                 i += 1;
             }
@@ -113,14 +136,20 @@ fn expand_variant(raw: &str, shell: &Shell) -> Result<Expanded, ShellError> {
 
         if c == '"' {
             i += 1;
-            while i < n && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < n && matches!(chars[i + 1], '$' | '\\' | '"') {
-                    text.push(chars[i + 1]);
+            while let Some(ch) = char_at(&chars, i) {
+                if ch == '"' {
+                    break;
+                }
+                if ch == '\\'
+                    && char_at(&chars, i + 1).is_some_and(|next| matches!(next, '$' | '\\' | '"'))
+                {
+                    let escaped = char_at(&chars, i + 1).unwrap_or(ch);
+                    text.push(escaped);
                     quoted.push(true);
                     i += 2;
                     continue;
                 }
-                if chars[i] == '$' {
+                if ch == '$' {
                     let consumed = expand_dollar(&chars, i, shell, &mut text, &mut quoted, true)?;
                     if consumed == 0 {
                         text.push('$');
@@ -131,7 +160,7 @@ fn expand_variant(raw: &str, shell: &Shell) -> Result<Expanded, ShellError> {
                     }
                     continue;
                 }
-                text.push(chars[i]);
+                text.push(ch);
                 quoted.push(true);
                 i += 1;
             }
@@ -143,7 +172,8 @@ fn expand_variant(raw: &str, shell: &Shell) -> Result<Expanded, ShellError> {
         }
 
         if c == '\\' && i + 1 < n {
-            text.push(chars[i + 1]);
+            let escaped = char_at(&chars, i + 1).unwrap_or(c);
+            text.push(escaped);
             quoted.push(true);
             i += 2;
             continue;
@@ -179,15 +209,15 @@ fn expand_dollar(
 ) -> Result<usize, ShellError> {
     let n = chars.len();
 
-    if start + 1 < n && chars[start + 1] == '(' {
-        if start + 2 < n && chars[start + 2] == '(' {
+    if char_at(chars, start + 1) == Some('(') {
+        if char_at(chars, start + 2) == Some('(') {
             let mut depth = 1usize;
             let mut i = start + 3;
-            while i < n {
-                match chars[i] {
+            while let Some(ch) = char_at(chars, i) {
+                match ch {
                     '(' => depth += 1,
                     ')' => {
-                        depth -= 1;
+                        depth = depth.saturating_sub(1);
                         if depth == 0 {
                             break;
                         }
@@ -199,25 +229,19 @@ fn expand_dollar(
             if i >= n {
                 return Err(ShellError::eval("unfinished arithmetic expansion"));
             }
-            let expr: String = chars[start + 3..i].iter().collect();
-            let value = eval_arith(&expr, shell)?;
-            text.push_str(&value.to_string());
-            let vlen = value.to_string().len();
-            if in_dquote {
-                quoted_out.extend(std::iter::repeat_n(true, vlen));
-            } else {
-                quoted_out.extend(std::iter::repeat_n(false, vlen));
-            }
+            let expr = text_range(chars, start + 3, i);
+            let value = eval_arith(&expr, shell)?.to_string();
+            push_expanded(text, quoted_out, &value, in_dquote);
             return Ok(i - start + 2);
         }
 
         let mut depth = 1usize;
         let mut i = start + 2;
-        while i < n {
-            match chars[i] {
+        while let Some(ch) = char_at(chars, i) {
+            match ch {
                 '(' => depth += 1,
                 ')' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         break;
                     }
@@ -229,26 +253,20 @@ fn expand_dollar(
         if i >= n {
             return Err(ShellError::eval("unfinished command substitution"));
         }
-        let inner: String = chars[start + 2..i].iter().collect();
+        let inner = text_range(chars, start + 2, i);
         let value = command_substitute(&inner, shell)?;
-        text.push_str(&value);
-        let vlen = value.len();
-        if in_dquote {
-            quoted_out.extend(std::iter::repeat_n(true, vlen));
-        } else {
-            quoted_out.extend(std::iter::repeat_n(false, vlen));
-        }
+        push_expanded(text, quoted_out, &value, in_dquote);
         return Ok(i - start + 1);
     }
 
-    if start + 1 < n && chars[start + 1] == '{' {
+    if char_at(chars, start + 1) == Some('{') {
         let mut depth = 1usize;
         let mut i = start + 2;
-        while i < n {
-            match chars[i] {
+        while let Some(ch) = char_at(chars, i) {
+            match ch {
                 '{' => depth += 1,
                 '}' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         break;
                     }
@@ -260,44 +278,25 @@ fn expand_dollar(
         if i >= n {
             return Err(ShellError::eval("unclosed ${"));
         }
-        let name: String = chars[start + 2..i].iter().collect();
+        let name = text_range(chars, start + 2, i);
         let value = param_value(&name, shell);
-        text.push_str(&value);
-        let vlen = value.len();
-        if in_dquote {
-            quoted_out.extend(std::iter::repeat_n(true, vlen));
-        } else {
-            quoted_out.extend(std::iter::repeat_n(false, vlen));
-        }
+        push_expanded(text, quoted_out, &value, in_dquote);
         return Ok(i - start + 1);
     }
 
-    if start + 1 < n && chars[start + 1] == '?' {
+    if char_at(chars, start + 1) == Some('?') {
         let value = shell.last_status.to_string();
-        text.push_str(&value);
-        let vlen = value.len();
-        if in_dquote {
-            quoted_out.extend(std::iter::repeat_n(true, vlen));
-        } else {
-            quoted_out.extend(std::iter::repeat_n(false, vlen));
-        }
+        push_expanded(text, quoted_out, &value, in_dquote);
         return Ok(2);
     }
 
-    if start + 1 < n && chars[start + 1] == '!' {
+    if char_at(chars, start + 1) == Some('!') {
         let value = shell.last_bg_pid.map(|p| p.to_string()).unwrap_or_default();
-        text.push_str(&value);
-        let vlen = value.len();
-        if in_dquote {
-            quoted_out.extend(std::iter::repeat_n(true, vlen));
-        } else {
-            quoted_out.extend(std::iter::repeat_n(false, vlen));
-        }
+        push_expanded(text, quoted_out, &value, in_dquote);
         return Ok(2);
     }
 
-    if start + 1 < n {
-        let c = chars[start + 1];
+    if let Some(c) = char_at(chars, start + 1) {
         let name_len = if c.is_ascii_digit() {
             1
         } else if c.is_ascii_alphabetic() || c == '_' {
@@ -305,15 +304,9 @@ fn expand_dollar(
         } else {
             return Ok(0);
         };
-        let name: String = chars[start + 1..start + 1 + name_len].iter().collect();
+        let name = text_range(chars, start + 1, start + 1 + name_len);
         let value = param_value(&name, shell);
-        text.push_str(&value);
-        let vlen = value.len();
-        if in_dquote {
-            quoted_out.extend(std::iter::repeat_n(true, vlen));
-        } else {
-            quoted_out.extend(std::iter::repeat_n(false, vlen));
-        }
+        push_expanded(text, quoted_out, &value, in_dquote);
         return Ok(1 + name_len);
     }
 
@@ -322,7 +315,7 @@ fn expand_dollar(
 
 fn read_ident_len(chars: &[char], start: usize) -> usize {
     let mut i = start;
-    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+    while char_at(chars, i).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
         i += 1;
     }
     i - start
@@ -348,11 +341,9 @@ fn field_split(expanded: &Expanded) -> Vec<Expanded> {
     let chars: Vec<char> = expanded.text.chars().collect();
     let mut qiter = expanded.quoted.iter();
 
-    let n = chars.len();
     let mut i = 0usize;
 
-    while i < n {
-        let c = chars[i];
+    while let Some(&c) = chars.get(i) {
         let is_q = qiter.next().copied().unwrap_or(false);
 
         if !is_q && is_ifs(c) {
@@ -392,11 +383,15 @@ fn field_split(expanded: &Expanded) -> Vec<Expanded> {
 
 fn brace_expand(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    brace_expand_into(raw, &mut out);
+    brace_expand_into(raw, &mut out, 0);
     out
 }
 
-fn brace_expand_into(raw: &str, out: &mut Vec<String>) {
+fn brace_expand_into(raw: &str, out: &mut Vec<String>, depth: usize) {
+    if depth >= MAX_BRACE_DEPTH {
+        out.push(raw.to_string());
+        return;
+    }
     let chars: Vec<char> = raw.chars().collect();
 
     let open = find_unquoted_char(&chars, '{');
@@ -416,19 +411,40 @@ fn brace_expand_into(raw: &str, out: &mut Vec<String>) {
         }
     };
 
-    let prefix: String = chars[..open].iter().collect();
-    let inner: String = chars[open + 1..close].iter().collect();
-    let tail: String = chars[close + 1..].iter().collect();
+    let Some(prefix) = chars
+        .get(..open)
+        .map(|items| items.iter().collect::<String>())
+    else {
+        out.push(raw.to_string());
+        return;
+    };
+    let Some(inner) = chars
+        .get(open + 1..close)
+        .map(|items| items.iter().collect::<String>())
+    else {
+        out.push(raw.to_string());
+        return;
+    };
+    let Some(tail) = chars
+        .get(close + 1..)
+        .map(|items| items.iter().collect::<String>())
+    else {
+        out.push(raw.to_string());
+        return;
+    };
 
     let alternatives = split_top_commas(&inner);
     let expanded_alts = if alternatives.len() == 2 {
-        match expand_range(&alternatives[0], &alternatives[1]) {
-            Some(range) => range,
-            None => alternatives,
+        match (alternatives.first().cloned(), alternatives.get(1).cloned()) {
+            (Some(first), Some(last)) => expand_range(&first, &last).unwrap_or(alternatives),
+            _ => alternatives,
         }
     } else if alternatives.len() == 1 {
-        match split_once_dots(&alternatives[0]) {
-            Some((a, b)) => expand_range(a, b).unwrap_or(alternatives),
+        match alternatives.first().cloned() {
+            Some(only) => match split_once_dots(&only) {
+                Some((a, b)) => expand_range(a, b).unwrap_or(alternatives),
+                None => alternatives,
+            },
             None => alternatives,
         }
     } else {
@@ -437,7 +453,7 @@ fn brace_expand_into(raw: &str, out: &mut Vec<String>) {
 
     for alt in expanded_alts {
         let rebuilt = format!("{}{}{}", prefix, alt, tail);
-        brace_expand_into(&rebuilt, out);
+        brace_expand_into(&rebuilt, out, depth + 1);
     }
 }
 
@@ -463,7 +479,7 @@ fn find_unquoted_char(chars: &[char], target: char) -> Option<usize> {
             continue;
         }
         if !in_squote && !in_dquote && c == target {
-            if target == '{' && i > 0 && chars[i - 1] == '$' {
+            if target == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
                 continue;
             }
             return Some(i);
@@ -478,7 +494,9 @@ fn find_matching_brace(chars: &[char], open: usize) -> Option<usize> {
     let mut escaped = false;
     let mut depth = 0usize;
     for i in open..chars.len() {
-        let c = chars[i];
+        let Some(&c) = chars.get(i) else {
+            continue;
+        };
         if escaped {
             escaped = false;
             continue;
@@ -496,13 +514,13 @@ fn find_matching_brace(chars: &[char], open: usize) -> Option<usize> {
             continue;
         }
         if !in_squote && !in_dquote {
-            if c == '{' && i > 0 && chars[i - 1] == '$' {
+            if c == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
                 continue;
             }
             if c == '{' {
                 depth += 1;
             } else if c == '}' {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(i);
                 }
@@ -539,20 +557,30 @@ fn split_top_commas(inner: &str) -> Vec<String> {
             continue;
         }
         if !in_squote && !in_dquote {
-            if c == '{' && i > 0 && chars[i - 1] == '$' {
+            if c == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
                 continue;
             }
             if c == '{' {
                 depth += 1;
             } else if c == '}' {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
             } else if c == ',' && depth == 0 {
-                parts.push(chars[start..i].iter().collect());
+                parts.push(
+                    chars
+                        .get(start..i)
+                        .map(|items| items.iter().collect())
+                        .unwrap_or_default(),
+                );
                 start = i + 1;
             }
         }
     }
-    parts.push(chars[start..].iter().collect());
+    parts.push(
+        chars
+            .get(start..)
+            .map(|items| items.iter().collect())
+            .unwrap_or_default(),
+    );
     parts
 }
 
@@ -586,8 +614,8 @@ fn expand_range(first: &str, last: &str) -> Option<Vec<String>> {
     }
 
     if first.len() == 1 && last.len() == 1 {
-        let a = first.chars().next().unwrap();
-        let b = last.chars().next().unwrap();
+        let a = first.chars().next()?;
+        let b = last.chars().next()?;
         if a.is_ascii_alphabetic()
             && b.is_ascii_alphabetic()
             && a <= b
@@ -691,9 +719,9 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
     let mut star_pi = None;
     let mut star_ti = 0usize;
 
-    while ti < t.len() {
-        if pi < p.len() {
-            match p[pi] {
+    while let Some(&tc) = t.get(ti) {
+        if let Some(&pc) = p.get(pi) {
+            match pc {
                 '*' => {
                     star_pi = Some(pi);
                     star_ti = ti;
@@ -706,7 +734,7 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
                     continue;
                 }
                 '[' => {
-                    let (matched, next_pi) = match_class(p, pi, t[ti]);
+                    let (matched, next_pi) = match_class(p, pi, tc);
                     if matched {
                         pi = next_pi;
                         ti += 1;
@@ -714,7 +742,7 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
                     }
                 }
                 c => {
-                    if c == t[ti] {
+                    if c == tc {
                         pi += 1;
                         ti += 1;
                         continue;
@@ -733,7 +761,7 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
         return false;
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while p.get(pi) == Some(&'*') {
         pi += 1;
     }
 
@@ -742,24 +770,29 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
 
 fn match_class(p: &[char], start: usize, c: char) -> (bool, usize) {
     let mut i = start + 1;
-    let negate = i < p.len() && (p[i] == '!' || p[i] == '^');
+    let negate = matches!(p.get(i).copied(), Some('!' | '^'));
     if negate {
         i += 1;
     }
     let mut matched = false;
     let mut first = true;
-    while i < p.len() && (first || p[i] != ']') {
+    while let Some(&pc) = p.get(i) {
+        if !first && pc == ']' {
+            break;
+        }
         first = false;
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            let lo = p[i];
-            let hi = p[i + 2];
+        if let (Some(&dash), Some(&hi)) = (p.get(i + 1), p.get(i + 2))
+            && dash == '-'
+            && hi != ']'
+        {
+            let lo = pc;
             if c >= lo && c <= hi {
                 matched = true;
             }
             i += 3;
             continue;
         }
-        if p[i] == c {
+        if pc == c {
             matched = true;
         }
         i += 1;
@@ -778,6 +811,7 @@ fn eval_arith(expr: &str, shell: &Shell) -> Result<i64, ShellError> {
     let mut parser = ArithParser {
         chars: expr.chars().collect(),
         pos: 0,
+        depth: 0,
         shell,
     };
     let v = parser.parse_expr()?;
@@ -791,6 +825,7 @@ fn eval_arith(expr: &str, shell: &Shell) -> Result<i64, ShellError> {
 struct ArithParser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     shell: &'a Shell,
 }
 
@@ -943,6 +978,16 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<i64, ShellError> {
+        if self.depth >= MAX_ARITH_DEPTH {
+            return Err(ShellError::eval("arithmetic expression nested too deeply"));
+        }
+        self.depth += 1;
+        let result = self.parse_unary_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<i64, ShellError> {
         self.skip_ws();
         match self.peek() {
             Some('-') => {
@@ -981,7 +1026,7 @@ impl<'a> ArithParser<'a> {
                 while self.peek().map(|x| x.is_ascii_digit()).unwrap_or(false) {
                     self.pos += 1;
                 }
-                let s: String = self.chars[start..self.pos].iter().collect();
+                let s = text_range(&self.chars, start, self.pos);
                 s.parse::<i64>().map_err(|_| ShellError::eval("bad number"))
             }
             Some(_) => {
@@ -996,7 +1041,7 @@ impl<'a> ArithParser<'a> {
                     {
                         self.pos += 1;
                     }
-                    let name: String = self.chars[start..self.pos].iter().collect();
+                    let name = text_range(&self.chars, start, self.pos);
                     let value = param_value(&name, self.shell);
                     value
                         .trim()
@@ -1025,7 +1070,9 @@ mod tests {
     }
 
     fn expand_single(raw: &str, shell: &Shell) -> Vec<String> {
-        expand_word(raw, shell).unwrap()
+        let result = expand_word(raw, shell);
+        assert!(result.is_ok(), "expansion failed for {:?}", raw);
+        result.unwrap_or_default()
     }
 
     #[test]

@@ -1,10 +1,10 @@
 # Benchmark
 
-Performance comparison between `eazyshell` and GNU `bash`, measured with the release build on Linux.
+Performance comparison between `vaultsh` and GNU `bash`, measured with the release build on Linux.
 
 ## Methodology
 
-- **Binary**: `target/release/eazyshell` (release build)
+- **Binary**: `target/release/vaultsh` (release build)
 - **Reference**: system `bash`
 - **Iterations**: median of 5 runs per benchmark
 - **Measurement**: wall-clock elapsed time for the full shell run (including process startup)
@@ -13,7 +13,7 @@ Performance comparison between `eazyshell` and GNU `bash`, measured with the rel
 
 ## Results
 
-| Benchmark | eazyshell | bash | ratio (eazyshell/bash) |
+| Benchmark | vaultsh | bash | ratio (vaultsh/bash) |
 |---|---:|---:|---:|
 | Startup (empty input) | 3.96 ms | 5.25 ms | 0.75x |
 | 200 external commands | 7.21 ms | 10.37 ms | 0.70x |
@@ -24,17 +24,17 @@ Performance comparison between `eazyshell` and GNU `bash`, measured with the rel
 
 ## Interpretation
 
-`eazyshell` is **faster than bash** on the common paths:
+`vaultsh` is **faster than bash** on the common paths:
 
 - Shell startup (0.75x)
 - External command execution (0.70x)
 - Builtin execution (0.63x)
 - Arithmetic expansion (0.35x) — notably ~3x faster
 
-`eazyshell` is **slower than bash** on:
+`vaultsh` is **slower than bash** on:
 
 - **Multi-stage pipelines (1.35x)** — bash has highly optimized pipe internals.
-- **Command substitution (1.86x)** — the main cost. Each `$(...)` spawns a fresh `eazyshell` process (process-per-substitution design), which is inherently heavier and compounds with multiple/inline substitutions.
+- **Command substitution (1.86x)** — the main cost. Each `$(...)` spawns a fresh `vaultsh` process (process-per-substitution design), which is inherently heavier and compounds with multiple/inline substitutions.
 
 ## Notes
 

@@ -1,4 +1,5 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Command {
     pub argv: Vec<String>,
     pub env_assigns: Vec<String>,
@@ -36,6 +37,7 @@ impl Default for Command {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Pipeline {
     pub commands: Vec<Command>,
 }
@@ -55,6 +57,7 @@ impl Default for Pipeline {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IfStmt {
     pub condition: Box<AstNode>,
     pub then_body: Box<AstNode>,
@@ -62,12 +65,14 @@ pub struct IfStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct WhileStmt {
     pub condition: Box<AstNode>,
     pub body: Box<AstNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ForStmt {
     pub var: String,
     pub wordlist: Vec<String>,
@@ -75,6 +80,7 @@ pub struct ForStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AstNode {
     Command {
         command: Command,
@@ -97,11 +103,8 @@ pub enum AstNode {
     Background {
         body: Box<AstNode>,
     },
-    #[allow(dead_code)]
     If(IfStmt),
-    #[allow(dead_code)]
     While(WhileStmt),
-    #[allow(dead_code)]
     For(ForStmt),
     Group {
         body: Box<AstNode>,

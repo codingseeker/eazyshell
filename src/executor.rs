@@ -158,7 +158,9 @@ fn spawn_child(
 
 fn build_process(name: &str, argv: &[String], shell: &Shell) -> ProcessCommand {
     let mut process = ProcessCommand::new(name);
-    process.args(&argv[1..]);
+    if let Some(args) = argv.get(1..) {
+        process.args(args);
+    }
     process.env_clear();
     for (k, v) in &shell.variables {
         process.env(k, v);
@@ -191,17 +193,11 @@ fn eval_background(body: &AstNode, shell: &mut Shell) -> Result<i32, ShellError>
             ))
         }
         AstNode::Pipeline { pipeline } => {
-            if pipeline.commands.len() == 1
-                && !cmd_has_redirection(&pipeline.commands[0])
-                && !is_builtin_name(
-                    pipeline.commands[0]
-                        .argv
-                        .first()
-                        .map(|s| s.as_str())
-                        .unwrap_or(""),
-                )
+            if let Some(cmd) = pipeline.commands.first()
+                && pipeline.commands.len() == 1
+                && !cmd_has_redirection(cmd)
+                && !is_builtin_name(cmd.argv.first().map(|s| s.as_str()).unwrap_or(""))
             {
-                let cmd = &pipeline.commands[0];
                 apply_assignments(&cmd.env_assigns, shell)?;
                 let argv = expand_argv(cmd, shell)?;
                 let name = match argv.first() {
@@ -264,8 +260,12 @@ fn apply_assignments(env_assigns: &[String], shell: &mut Shell) -> Result<(), Sh
             Some(i) => i,
             None => continue,
         };
-        let name = &raw[..eq];
-        let value_text = &raw[eq + 1..];
+        let Some(name) = raw.get(..eq) else {
+            continue;
+        };
+        let Some(value_text) = raw.get(eq + 1..) else {
+            continue;
+        };
         let fields = expand_word(value_text, shell)?;
         let value = fields.join(" ");
         shell.set_var(name, &value);
@@ -329,8 +329,17 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
         return Ok(0);
     }
     if n == 1 {
-        let mut process = build_process(&argvs[0][0], &argvs[0], shell);
-        let heredoc = configure_redirections(&mut process, cmds[0], shell)?;
+        let Some(argv) = argvs.first() else {
+            return Ok(0);
+        };
+        let Some(name) = argv.first() else {
+            return Ok(0);
+        };
+        let Some(cmd) = cmds.first() else {
+            return Ok(0);
+        };
+        let mut process = build_process(name, argv, shell);
+        let heredoc = configure_redirections(&mut process, cmd, shell)?;
         let mut child = spawn_child(&mut process, heredoc)?;
         let status = child
             .wait()
@@ -341,32 +350,28 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
     }
 
     let mut processes: Vec<(ProcessCommand, Option<String>)> = Vec::with_capacity(n);
-    for idx in 0..n {
-        let argv = &argvs[idx];
-        let mut process = build_process(&argv[0], argv, shell);
-        let heredoc = configure_redirections(&mut process, cmds[idx], shell)?;
+    for (argv, cmd) in argvs.iter().zip(cmds.iter()) {
+        let Some(name) = argv.first() else {
+            continue;
+        };
+        let mut process = build_process(name, argv, shell);
+        let heredoc = configure_redirections(&mut process, cmd, shell)?;
         processes.push((process, heredoc));
     }
 
-    let mut children: Vec<std::process::Child> = Vec::with_capacity(n);
-
+    let total = processes.len();
+    let mut children: Vec<std::process::Child> = Vec::with_capacity(total);
+    let mut previous_stdout: Option<std::process::ChildStdout> = None;
     let mut spawn_error: Option<ShellError> = None;
-    for idx in 0..n {
+
+    for (idx, (mut process, heredoc)) in processes.into_iter().enumerate() {
         if spawn_error.is_some() {
             break;
         }
-        let (mut process, heredoc) =
-            std::mem::replace(&mut processes[idx], (ProcessCommand::new(""), None));
-        if idx > 0 {
-            process.stdin(
-                children[idx - 1]
-                    .stdout
-                    .take()
-                    .map(Stdio::from)
-                    .unwrap_or(Stdio::null()),
-            );
+        if let Some(stdout) = previous_stdout.take() {
+            process.stdin(Stdio::from(stdout));
         }
-        if idx + 1 < n {
+        if idx + 1 < total {
             process.stdout(Stdio::piped());
         }
         let mut child = match process.spawn() {
@@ -382,6 +387,7 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
             let _ = stdin.write_all(body.as_bytes());
             let _ = stdin.flush();
         }
+        previous_stdout = child.stdout.take();
         children.push(child);
     }
 

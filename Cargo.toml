@@ -1,6 +1,27 @@
 [package]
-name = "eazyshell"
+name = "vaultsh"
 version = "0.1.0"
 edition = "2024"
+description = "Zero-trust, kernel-sandboxed, forensically auditable restricted shell"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/codingseeker/vaultsh"
+
+[lib]
+name = "vaultsh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vaultsh"
+path = "src/main.rs"
+
+[features]
+default = []
+arbitrary = ["dep:arbitrary"]
 
 [dependencies]
+arbitrary = { version = "1.4", features = ["derive"], optional = true }
+
+[workspace]
+members = ["."]
+resolver = "3"
+exclude = ["fuzz"]

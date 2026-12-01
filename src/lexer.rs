@@ -8,10 +8,9 @@ fn is_operator_char(c: char) -> bool {
 }
 
 fn word_continues_at(src: &[char], idx: usize) -> bool {
-    if idx >= src.len() {
+    let Some(&c) = src.get(idx) else {
         return false;
-    }
-    let c = src[idx];
+    };
     !(c == ' ' || c == '\t' || is_operator_char(c))
 }
 
@@ -23,20 +22,21 @@ fn is_identifier_cont(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+fn slice_text(src: &[char], start: usize, end: usize) -> Option<String> {
+    src.get(start..end).map(|items| items.iter().collect())
+}
+
 fn read_variable_name(src: &[char], start: usize) -> Option<(String, usize)> {
-    if start >= src.len() {
-        return None;
-    }
-    let c = src[start];
+    let c = src.get(start).copied()?;
     if c.is_ascii_digit() {
         return Some((c.to_string(), start + 1));
     }
     if is_identifier_start(c) {
         let mut end = start + 1;
-        while end < src.len() && is_identifier_cont(src[end]) {
+        while src.get(end).is_some_and(|ch| is_identifier_cont(*ch)) {
             end += 1;
         }
-        return Some((src[start..end].iter().collect(), end));
+        return Some((slice_text(src, start, end)?, end));
     }
     if matches!(c, '?' | '$' | '!' | '*' | '@') {
         return Some((c.to_string(), start + 1));
@@ -47,13 +47,14 @@ fn read_variable_name(src: &[char], start: usize) -> Option<(String, usize)> {
 fn read_braced_variable(src: &[char], start: usize) -> Result<(String, usize), ShellError> {
     let mut depth = 1usize;
     let mut i = start;
-    while i < src.len() {
-        match src[i] {
+    while let Some(&c) = src.get(i) {
+        match c {
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    let text: String = src[start..i].iter().collect();
+                    let text = slice_text(src, start, i)
+                        .ok_or_else(|| ShellError::lex("unclosed ${", start + 1))?;
                     return Ok((text, i + 1));
                 }
             }
@@ -72,8 +73,7 @@ fn read_word(src: &[char], pos: usize) -> Result<(String, bool, usize), ShellErr
     let mut i = pos;
     let mut col = pos + 1;
 
-    while i < src.len() {
-        let c = src[i];
+    while let Some(&c) = src.get(i) {
         if escaped {
             escaped = false;
             i += 1;
@@ -104,14 +104,14 @@ fn read_word(src: &[char], pos: usize) -> Result<(String, bool, usize), ShellErr
         if !in_squote && !in_dquote && (is_operator_char(c) || c == ' ' || c == '\t') {
             break;
         }
-        if !in_squote && c == '$' && i + 1 < src.len() && src[i + 1] == '(' {
+        if !in_squote && c == '$' && src.get(i + 1) == Some(&'(') {
             let mut depth = 0usize;
             let mut j = i + 1;
-            while j < src.len() {
-                match src[j] {
+            while let Some(&jc) = src.get(j) {
+                match jc {
                     '(' => depth += 1,
                     ')' => {
-                        depth -= 1;
+                        depth = depth.saturating_sub(1);
                         if depth == 0 {
                             j += 1;
                             break;
@@ -136,7 +136,7 @@ fn read_word(src: &[char], pos: usize) -> Result<(String, bool, usize), ShellErr
         return Err(ShellError::lex("trailing escape", col));
     }
 
-    let raw: String = src[pos..i].iter().collect();
+    let raw = slice_text(src, pos, i).unwrap_or_default();
     Ok((raw, quoted, i))
 }
 
@@ -158,19 +158,18 @@ fn push_value(tokens: &mut Vec<Token>, type_: TokenType, value: String) {
 
 pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
     let src: Vec<char> = line.chars().collect();
-    let len = src.len();
     let mut tokens: Vec<Token> = Vec::with_capacity(INIT_TOKEN_CAP);
     let mut pos = 0usize;
 
-    while pos < len {
-        let c = src[pos];
-
+    while let Some(&c) = src.get(pos) {
         if c == ' ' || c == '\t' {
             pos += 1;
             continue;
         }
 
-        if c == '#' && (pos == 0 || src[pos - 1] == ' ' || src[pos - 1] == '\t') {
+        let at_boundary =
+            pos == 0 || matches!(src.get(pos.saturating_sub(1)).copied(), Some(' ' | '\t'));
+        if c == '#' && at_boundary {
             break;
         }
 
@@ -242,11 +241,11 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
             let start = i;
             let mut paren_depth = 1usize;
             let mut col = pos + 3;
-            while i < len {
-                match src[i] {
+            while let Some(&ch) = src.get(i) {
+                match ch {
                     '(' => paren_depth += 1,
                     ')' => {
-                        paren_depth -= 1;
+                        paren_depth = paren_depth.saturating_sub(1);
                         if paren_depth == 0 {
                             break;
                         }
@@ -261,20 +260,21 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
             }
             if word_continues_at(&src, i + 1) {
                 let (word, quoted, after) = read_word(&src, pos)?;
-                push_value(
-                    &mut tokens,
-                    if is_assignment_word(&word) {
-                        TokenType::Assign
-                    } else {
-                        TokenType::Word
-                    },
-                    word,
-                );
-                tokens.last_mut().unwrap().quoted = quoted;
+                let type_ = if is_assignment_word(&word) {
+                    TokenType::Assign
+                } else {
+                    TokenType::Word
+                };
+                tokens.push(Token {
+                    type_,
+                    value: Some(word),
+                    quoted,
+                });
                 pos = after;
                 continue;
             }
-            let expr: String = src[start..i].iter().collect();
+            let expr = slice_text(&src, start, i)
+                .ok_or_else(|| ShellError::lex("unfinished $(( expression", col))?;
             push_value(&mut tokens, TokenType::Arith, expr);
             pos = i + 2;
             continue;
@@ -285,11 +285,11 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
             let start = i;
             let mut paren_depth = 1usize;
             let mut col = pos + 2;
-            while i < len {
-                match src[i] {
+            while let Some(&ch) = src.get(i) {
+                match ch {
                     '(' => paren_depth += 1,
                     ')' => {
-                        paren_depth -= 1;
+                        paren_depth = paren_depth.saturating_sub(1);
                         if paren_depth == 0 {
                             break;
                         }
@@ -304,20 +304,21 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
             }
             if word_continues_at(&src, i + 1) {
                 let (word, quoted, after) = read_word(&src, pos)?;
-                push_value(
-                    &mut tokens,
-                    if is_assignment_word(&word) {
-                        TokenType::Assign
-                    } else {
-                        TokenType::Word
-                    },
-                    word,
-                );
-                tokens.last_mut().unwrap().quoted = quoted;
+                let type_ = if is_assignment_word(&word) {
+                    TokenType::Assign
+                } else {
+                    TokenType::Word
+                };
+                tokens.push(Token {
+                    type_,
+                    value: Some(word),
+                    quoted,
+                });
                 pos = after;
                 continue;
             }
-            let inner: String = src[start..i].iter().collect();
+            let inner =
+                slice_text(&src, start, i).ok_or_else(|| ShellError::lex("unfinished $(", col))?;
             let full = format!("$({})", inner);
             tokens.push(Token {
                 type_: TokenType::Word,
@@ -375,7 +376,10 @@ fn is_assignment_word(word: &str) -> bool {
         Some(i) => i,
         None => return false,
     };
-    let name = &word[..name_end];
+    let name = match word.get(..name_end) {
+        Some(name) => name,
+        None => return false,
+    };
     if name.is_empty() {
         return false;
     }
@@ -396,17 +400,22 @@ fn is_assignment_word(word: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn tokenize_ok(line: &str) -> Vec<Token> {
+        let result = tokenize(line);
+        assert!(
+            result.is_ok(),
+            "expected tokenization to succeed for {:?}",
+            line
+        );
+        result.unwrap_or_default()
+    }
+
     fn types(line: &str) -> Vec<TokenType> {
-        tokenize(line)
-            .unwrap()
-            .into_iter()
-            .map(|t| t.type_)
-            .collect()
+        tokenize_ok(line).into_iter().map(|t| t.type_).collect()
     }
 
     fn values(line: &str) -> Vec<String> {
-        tokenize(line)
-            .unwrap()
+        tokenize_ok(line)
             .into_iter()
             .map(|t| t.value.unwrap_or_default())
             .collect()
@@ -414,8 +423,8 @@ mod tests {
 
     #[test]
     fn empty_input_yields_no_tokens() {
-        assert!(tokenize("").unwrap().is_empty());
-        assert!(tokenize("   \t  ").unwrap().is_empty());
+        assert!(tokenize("").is_ok_and(|tokens| tokens.is_empty()));
+        assert!(tokenize("   \t  ").is_ok_and(|tokens| tokens.is_empty()));
     }
 
     #[test]
@@ -426,11 +435,14 @@ mod tests {
 
     #[test]
     fn single_quotes_group_without_expansion() {
-        let toks = tokenize("'a b'").unwrap();
+        let toks = tokenize_ok("'a b'");
         assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].type_, TokenType::Word);
-        assert_eq!(toks[0].value.as_deref(), Some("'a b'"));
-        assert!(toks[0].quoted);
+        let Some(tok) = toks.first() else {
+            unreachable!();
+        };
+        assert_eq!(tok.type_, TokenType::Word);
+        assert_eq!(tok.value.as_deref(), Some("'a b'"));
+        assert!(tok.quoted);
     }
 
     #[test]
@@ -445,10 +457,13 @@ mod tests {
 
     #[test]
     fn backslash_escape_makes_next_char_literal() {
-        let toks = tokenize("a\\ b").unwrap();
+        let toks = tokenize_ok("a\\ b");
         assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].value.as_deref(), Some("a\\ b"));
-        assert!(toks[0].quoted);
+        let Some(tok) = toks.first() else {
+            unreachable!();
+        };
+        assert_eq!(tok.value.as_deref(), Some("a\\ b"));
+        assert!(tok.quoted);
     }
 
     #[test]
@@ -528,9 +543,12 @@ mod tests {
 
     #[test]
     fn hash_in_word_is_not_a_comment() {
-        let toks = tokenize("a#b").unwrap();
+        let toks = tokenize_ok("a#b");
         assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].value.as_deref(), Some("a#b"));
+        let Some(tok) = toks.first() else {
+            unreachable!();
+        };
+        assert_eq!(tok.value.as_deref(), Some("a#b"));
     }
 
     #[test]
@@ -582,19 +600,24 @@ mod tests {
 
     #[test]
     fn command_substitution_is_a_word() {
-        let toks = tokenize("$(echo hi)").unwrap();
+        let toks = tokenize_ok("$(echo hi)");
         assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].type_, TokenType::Word);
-        assert_eq!(toks[0].value.as_deref(), Some("$(echo hi)"));
-        assert!(!toks[0].quoted);
+        let Some(tok) = toks.first() else {
+            unreachable!();
+        };
+        assert_eq!(tok.type_, TokenType::Word);
+        assert_eq!(tok.value.as_deref(), Some("$(echo hi)"));
+        assert!(!tok.quoted);
     }
 
     #[test]
     fn command_substitution_nested_is_captured_raw() {
-        let line = "$(echo $(echo hi))";
-        let toks = tokenize(line).unwrap();
+        let toks = tokenize_ok("$(echo $(echo hi))");
         assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].value.as_deref(), Some("$(echo $(echo hi))"));
+        let Some(tok) = toks.first() else {
+            unreachable!();
+        };
+        assert_eq!(tok.value.as_deref(), Some("$(echo $(echo hi))"));
     }
 
     #[test]
@@ -609,8 +632,11 @@ mod tests {
 
     #[test]
     fn single_char_dollar_is_word() {
-        let toks = tokenize("$ x").unwrap();
+        let toks = tokenize_ok("$ x");
         assert_eq!(toks.len(), 2);
-        assert_eq!(toks[0].value.as_deref(), Some("$"));
+        let Some(tok) = toks.first() else {
+            unreachable!();
+        };
+        assert_eq!(tok.value.as_deref(), Some("$"));
     }
 }
