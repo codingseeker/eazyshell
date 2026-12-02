@@ -427,7 +427,7 @@ fn build_landlock_ruleset(
         .set_compatibility(CompatLevel::BestEffort)
         .log_new_exec(true)
         .map_err(|error| ShellError::policy(format!("landlock log_new_exec failed: {}", error)))?
-        .set_compatibility(base_compat);
+        .set_compatibility(CompatLevel::BestEffort);
 
     let exec_file_access = AccessFs::Execute | AccessFs::ReadFile;
     let exec_dir_access = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;

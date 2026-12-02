@@ -425,3 +425,128 @@ fn verify_log_rejects_truncated_tail() {
         stderr
     );
 }
+
+#[test]
+fn verify_log_rejects_wrong_pubkey_and_bad_signature() {
+    let session = short_session();
+    let wrong_pub = session.log.with_file_name("wrong.pub");
+    must(std::fs::write(&wrong_pub, format!("{}\n", "00".repeat(32))));
+
+    let wrong_verify = run_verify(&session.log, &wrong_pub);
+    assert!(!wrong_verify.status.success(), "wrong pubkey was accepted");
+
+    let text = must(std::fs::read_to_string(&session.log));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some(first) = lines.first_mut() {
+        let mut obj: Value = must(serde_json::from_str(first));
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "signature".to_string(),
+                Value::String(format!("ff{}", "00".repeat(63))),
+            );
+        }
+        *first = must(serde_json::to_string(&obj));
+    }
+    let bad_sig_log = session.log.with_file_name("audit_bad_sig.jsonl");
+    must(std::fs::write(
+        &bad_sig_log,
+        format!("{}\n", lines.join("\n")),
+    ));
+
+    let sig_verify = run_verify(&bad_sig_log, &session.pubkey());
+    let sig_stderr = String::from_utf8_lossy(&sig_verify.stderr);
+    assert!(!sig_verify.status.success(), "bad signature was accepted");
+    assert!(
+        sig_stderr.contains("Ed25519 signature is invalid"),
+        "stderr was: {:?}",
+        sig_stderr
+    );
+}
+
+#[test]
+fn fg_exit_and_builtin_policy_denial_and_key_isolation_are_audited() {
+    let dir = session_dir();
+    let policy_path = dir.join("policy.toml");
+    let log_path = dir.join("audit.jsonl");
+    let key_path = dir.join("signing.key");
+    let pub_path = dir.join("audit.jsonl.pub");
+    let env_policy = r#"
+name = "telemetry-isolation"
+
+[[exec.allow]]
+path = "/bin/true"
+check_paths = false
+
+[[exec.allow]]
+path = "/usr/bin/true"
+check_paths = false
+
+[[exec.allow]]
+path = "/bin/env"
+check_paths = false
+
+[[exec.allow]]
+path = "/usr/bin/env"
+check_paths = false
+
+[[exec.allow]]
+path = "/bin/sleep"
+check_paths = false
+
+[[exec.allow]]
+path = "/usr/bin/sleep"
+check_paths = false
+
+[sandbox]
+enabled = true
+strict_landlock = false
+allow_exec_child = false
+"#;
+    must(std::fs::write(&policy_path, env_policy));
+    must(std::fs::write(&key_path, format!("{}\n", "11".repeat(32))));
+
+    let mut child = must(
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env("EAZYSHELL_POLICY", &policy_path)
+            .env_remove("EAZYSHELL_PROFILE")
+            .env("VAULTSH_AUDIT_LOG", &log_path)
+            .env("VAULTSH_SIGNING_KEY", &key_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!("shell stdin was not captured");
+    };
+    must(stdin.write_all(
+        b"/bin/true &\nfg\n/bin/sleep 0.1 &\nfg\nexport PATH=/tmp\n/usr/bin/env\nexit 0\n",
+    ));
+    let output = must(child.wait_with_output());
+    assert_eq!(output.status.code(), Some(0));
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("VAULTSH_AUDIT_LOG="));
+    assert!(!stdout.contains("VAULTSH_SIGNING_KEY="));
+    assert!(!stdout.contains("EAZYSHELL_AUDIT_LOG="));
+    assert!(!stdout.contains("EAZYSHELL_SIGNING_KEY="));
+
+    let verify = run_verify(&log_path, &pub_path);
+    assert!(
+        verify.status.success(),
+        "verify-log failed: {:?}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    let entries = read_entries(&log_path);
+    assert_eq!(
+        count_kind(&entries, "process_spawn"),
+        count_kind(&entries, "process_exit"),
+        "fg-awaited background job did not emit matching process_exit"
+    );
+    let denial = find_event(&entries, "policy_denial");
+    assert_eq!(number(payload(denial), "severity_id"), 4);
+    assert!(text(payload(denial), "raw_data").contains("export PATH=/tmp"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

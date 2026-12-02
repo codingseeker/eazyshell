@@ -106,9 +106,15 @@ fn do_fg(args: &[String], shell: &mut Shell) -> i32 {
         }
     };
     let mut job = shell.jobs.remove(idx);
+    let already_reaped = matches!(job.status, crate::shell::JobStatus::Done(_));
+    let pid = job.child.id();
     let cmdline = job.cmdline.clone();
     match job.child.wait() {
         Ok(status) => {
+            if !already_reaped {
+                let (exit_code, signal) = crate::shell::exit_parts(status);
+                let _ = shell.audit_exit(pid, exit_code, signal);
+            }
             let code = crate::shell::status_code(status);
             eprintln!("{} done with status {}", cmdline, code);
             code
@@ -250,6 +256,9 @@ fn do_export(args: &[String], shell: &mut Shell) -> i32 {
         };
         if let Err(error) = shell.set_var(name, value) {
             eprintln!("{}", error);
+            if matches!(&error, crate::error::ShellError::Policy { .. }) {
+                let _ = shell.audit_denial(&args.join(" "), "policy", &error.to_string());
+            }
             return 1;
         }
     }
@@ -260,6 +269,9 @@ fn do_unset(args: &[String], shell: &mut Shell) -> i32 {
     for arg in args.get(1..).unwrap_or(&[]) {
         if let Err(error) = shell.unset_var(arg) {
             eprintln!("{}", error);
+            if matches!(&error, crate::error::ShellError::Policy { .. }) {
+                let _ = shell.audit_denial(&args.join(" "), "policy", &error.to_string());
+            }
             return 1;
         }
     }

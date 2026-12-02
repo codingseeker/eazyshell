@@ -653,6 +653,10 @@ impl Policy {
                 || text.starts_with("CDPATH=")
                 || text.starts_with("EAZYSHELL_POLICY=")
                 || text.starts_with("EAZYSHELL_PROFILE=")
+                || text.starts_with("EAZYSHELL_AUDIT_LOG=")
+                || text.starts_with("EAZYSHELL_SIGNING_KEY=")
+                || text.starts_with("VAULTSH_AUDIT_LOG=")
+                || text.starts_with("VAULTSH_SIGNING_KEY=")
             {
                 return Err(ShellError::policy(
                     "environment or argv[0] spoofing is forbidden",
