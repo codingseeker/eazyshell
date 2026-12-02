@@ -6,6 +6,7 @@
 )]
 
 pub mod ast;
+pub mod attest;
 pub mod builtins;
 pub mod error;
 pub mod executor;
@@ -15,4 +16,5 @@ pub mod parser;
 pub mod policy;
 pub mod sandbox;
 pub mod shell;
+pub mod telemetry;
 pub mod token;

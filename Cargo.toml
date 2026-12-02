@@ -20,15 +20,21 @@ arbitrary = ["dep:arbitrary"]
 
 [dependencies]
 arbitrary = { version = "1.4", features = ["derive"], optional = true }
+blake3 = "1"
 caps = "0.5"
+ed25519-dalek = "3.0.0"
+getrandom = "0.3"
+hex = "0.4"
 landlock = "0.4.8"
 libc = "0.2"
 nix = { version = "0.31", features = ["fs", "process"] }
 rustix = { version = "1.1", features = ["fs", "process", "thread"] }
 seccompiler = "0.5.0"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 toml = "0.9"
+uuid = { version = "1", features = ["v4"] }
 
 [workspace]
 members = ["."]

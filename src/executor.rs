@@ -11,7 +11,7 @@ use crate::error::ShellError;
 use crate::expansion::{expand_cmd_word, expand_word};
 use crate::policy::AuthorizedCommand;
 use crate::sandbox;
-use crate::shell::{Shell, status_code};
+use crate::shell::{Shell, exit_parts, status_code};
 
 pub fn eval(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
     shell.policy.check_ast(node)?;
@@ -199,8 +199,12 @@ fn spawn_child(
     Ok(child)
 }
 
-fn build_process(command: &AuthorizedCommand, shell: &Shell) -> Result<ProcessCommand, ShellError> {
+fn build_process(
+    command: &AuthorizedCommand,
+    shell: &Shell,
+) -> Result<(ProcessCommand, String), ShellError> {
     let binary = sandbox::open_validated_binary(command, &shell.policy)?;
+    let digest = binary.sha256.clone();
     let env = shell.process_env();
     let mut prepared = sandbox::prepare_sandbox(
         &shell.policy,
@@ -223,30 +227,56 @@ fn build_process(command: &AuthorizedCommand, shell: &Shell) -> Result<ProcessCo
     unsafe {
         process.pre_exec(move || prepared.apply_pre_exec());
     }
-    Ok(process)
+    Ok((process, digest))
+}
+
+fn spawn_audited(
+    process: &mut ProcessCommand,
+    heredoc: Option<String>,
+    command: &AuthorizedCommand,
+    digest: &str,
+    shell: &Shell,
+) -> Result<std::process::Child, ShellError> {
+    let child = match spawn_child(process, heredoc) {
+        Ok(child) => child,
+        Err(error) => {
+            shell.audit_spawn_failure(command, digest, &error.to_string())?;
+            return Err(error);
+        }
+    };
+    shell.audit_spawn(child.id(), command, digest)?;
+    Ok(child)
 }
 
 fn run_foreground_process(
     mut process: ProcessCommand,
+    command: &AuthorizedCommand,
+    digest: &str,
     heredoc: Option<String>,
     capture_stdout: bool,
     shell: &mut Shell,
 ) -> Result<i32, ShellError> {
     if capture_stdout {
         process.stdout(Stdio::piped());
-        let child = spawn_child(&mut process, heredoc)?;
+        let child = spawn_audited(&mut process, heredoc, command, digest, shell)?;
+        let pid = child.id();
         let output = child
             .wait_with_output()
             .map_err(|e| ShellError::eval(format!("{}", e)))?;
+        let (code, signal) = exit_parts(output.status);
+        shell.audit_exit(pid, code, signal)?;
         shell.write_stdout(&output.stdout);
         let code = status_code(output.status);
         shell.last_status = code;
         return Ok(code);
     }
-    let mut child = spawn_child(&mut process, heredoc)?;
+    let mut child = spawn_audited(&mut process, heredoc, command, digest, shell)?;
+    let pid = child.id();
     let status = child
         .wait()
         .map_err(|e| ShellError::eval(format!("{}", e)))?;
+    let (code, signal) = exit_parts(status);
+    shell.audit_exit(pid, code, signal)?;
     let code = status_code(status);
     shell.last_status = code;
     Ok(code)
@@ -308,9 +338,10 @@ fn launch_background(
     cmd: &Command,
     shell: &mut Shell,
 ) -> Result<i32, ShellError> {
-    let mut process = build_process(authorized, shell)?;
+    let (mut process, digest) = build_process(authorized, shell)?;
+    shell.audit_expanded(authorized, &digest)?;
     let heredoc = configure_redirections(&mut process, cmd, shell)?;
-    let child = spawn_child(&mut process, heredoc)?;
+    let child = spawn_audited(&mut process, heredoc, authorized, &digest, shell)?;
     let pid = child.id();
     let cmdline = argv.join(" ");
     shell.add_job(child, cmdline);
@@ -401,10 +432,18 @@ fn eval_command(cmd: &Command, shell: &mut Shell) -> Result<i32, ShellError> {
 
     let os_argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
     let authorized = shell.policy.authorize_os_argv(&os_argv)?;
-    let mut process = build_process(&authorized, shell)?;
+    let (mut process, digest) = build_process(&authorized, shell)?;
+    shell.audit_expanded(&authorized, &digest)?;
     let heredoc = configure_redirections(&mut process, cmd, shell)?;
     let capture_stdout = shell.is_capturing_stdout() && cmd.outfile.is_none();
-    run_foreground_process(process, heredoc, capture_stdout, shell)
+    run_foreground_process(
+        process,
+        &authorized,
+        &digest,
+        heredoc,
+        capture_stdout,
+        shell,
+    )
 }
 
 fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellError> {
@@ -435,10 +474,18 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
         let Some((authorized, cmd, _)) = authorized_commands.first() else {
             return Ok(0);
         };
-        let mut process = build_process(authorized, shell)?;
+        let (mut process, digest) = build_process(authorized, shell)?;
+        shell.audit_expanded(authorized, &digest)?;
         let heredoc = configure_redirections(&mut process, cmd, shell)?;
         let capture_stdout = shell.is_capturing_stdout() && cmd.outfile.is_none();
-        return run_foreground_process(process, heredoc, capture_stdout, shell);
+        return run_foreground_process(
+            process,
+            authorized,
+            &digest,
+            heredoc,
+            capture_stdout,
+            shell,
+        );
     }
 
     let capture_last = shell.is_capturing_stdout()
@@ -446,11 +493,13 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
             .last()
             .is_some_and(|(_, cmd, _)| cmd.outfile.is_none());
 
-    let mut processes: Vec<(ProcessCommand, Option<String>)> = Vec::with_capacity(n);
+    let mut processes: Vec<(ProcessCommand, Option<String>, &AuthorizedCommand, String)> =
+        Vec::with_capacity(n);
     for (authorized, cmd, _) in &authorized_commands {
-        let mut process = build_process(authorized, shell)?;
+        let (mut process, digest) = build_process(authorized, shell)?;
+        shell.audit_expanded(authorized, &digest)?;
         let heredoc = configure_redirections(&mut process, cmd, shell)?;
-        processes.push((process, heredoc));
+        processes.push((process, heredoc, authorized, digest));
     }
 
     let total = processes.len();
@@ -458,7 +507,7 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
     let mut previous_stdout: Option<std::process::ChildStdout> = None;
     let mut spawn_error: Option<ShellError> = None;
 
-    for (idx, (mut process, heredoc)) in processes.into_iter().enumerate() {
+    for (idx, (mut process, heredoc, authorized, digest)) in processes.into_iter().enumerate() {
         if spawn_error.is_some() {
             break;
         }
@@ -471,10 +520,13 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
         let mut child = match process.spawn() {
             Ok(c) => c,
             Err(e) => {
-                spawn_error = Some(ShellError::eval(format!("failed to launch: {}", e)));
+                let error = ShellError::eval(format!("failed to launch: {}", e));
+                shell.audit_spawn_failure(authorized, &digest, &error.to_string())?;
+                spawn_error = Some(error);
                 break;
             }
         };
+        shell.audit_spawn(child.id(), authorized, &digest)?;
         if let Some(body) = heredoc
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -493,9 +545,14 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
 
     let mut last_code = 0;
     for mut child in children {
+        let pid = child.id();
         let status = child.wait();
         match status {
-            Ok(st) => last_code = status_code(st),
+            Ok(st) => {
+                let (code, signal) = exit_parts(st);
+                shell.audit_exit(pid, code, signal)?;
+                last_code = status_code(st);
+            }
             Err(e) => return Err(ShellError::eval(format!("{}", e))),
         }
     }

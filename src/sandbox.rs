@@ -34,6 +34,7 @@ struct PreparedLimits {
 pub struct ValidatedBinary {
     pub fd: OwnedFd,
     pub is_shebang: bool,
+    pub sha256: String,
 }
 
 pub struct PreparedSandbox {
@@ -128,46 +129,48 @@ pub fn open_validated_binary(
         )));
     }
 
-    if let Some(expected_sha256) = authorized.expected_sha256() {
-        file.seek(SeekFrom::Start(0)).map_err(|error| {
+    file.seek(SeekFrom::Start(0)).map_err(|error| {
+        ShellError::policy(format!(
+            "cannot rewind executable '{}': {}",
+            executable.display(),
+            error
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let count = file.read(&mut buf).map_err(|error| {
             ShellError::policy(format!(
-                "cannot rewind executable '{}': {}",
+                "cannot hash executable '{}': {}",
                 executable.display(),
                 error
             ))
         })?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            let count = file.read(&mut buf).map_err(|error| {
-                ShellError::policy(format!(
-                    "cannot hash executable '{}': {}",
-                    executable.display(),
-                    error
-                ))
-            })?;
-            if count == 0 {
-                break;
-            }
-            let Some(chunk) = buf.get(..count) else {
-                break;
-            };
-            hasher.update(chunk);
+        if count == 0 {
+            break;
         }
-        let actual = hasher.finalize();
-        if actual.as_slice() != expected_sha256 {
-            return Err(ShellError::policy(format!(
-                "executable digest mismatch for '{}'",
-                executable.display()
-            )));
-        }
+        let Some(chunk) = buf.get(..count) else {
+            break;
+        };
+        hasher.update(chunk);
     }
+    let actual = hasher.finalize();
+    if let Some(expected_sha256) = authorized.expected_sha256()
+        && actual.as_slice() != expected_sha256
+    {
+        return Err(ShellError::policy(format!(
+            "executable digest mismatch for '{}'",
+            executable.display()
+        )));
+    }
+    let digest = hex::encode(actual.as_slice());
 
     let _ = file.seek(SeekFrom::Start(0));
 
     Ok(ValidatedBinary {
         fd: file.into(),
         is_shebang,
+        sha256: digest,
     })
 }
 
@@ -421,6 +424,9 @@ fn build_landlock_ruleset(
     let mut created = builder
         .create()
         .map_err(|error| ShellError::policy(format!("landlock create failed: {}", error)))?
+        .set_compatibility(CompatLevel::BestEffort)
+        .log_new_exec(true)
+        .map_err(|error| ShellError::policy(format!("landlock log_new_exec failed: {}", error)))?
         .set_compatibility(base_compat);
 
     let exec_file_access = AccessFs::Execute | AccessFs::ReadFile;
