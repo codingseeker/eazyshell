@@ -20,6 +20,7 @@ use eazyshell::expansion::{expand_cmd_word, expand_word};
 use eazyshell::lexer::tokenize;
 use eazyshell::parser::parse;
 use eazyshell::policy::Policy;
+use eazyshell::sandbox::open_validated_binary;
 use eazyshell::shell::Shell;
 
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
@@ -31,12 +32,8 @@ struct TempDir {
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "eazyshell_{}_{}_{}",
-            label,
-            std::process::id(),
-            id
-        ));
+        let path =
+            std::env::temp_dir().join(format!("eazyshell_{}_{}_{}", label, std::process::id(), id));
         if let Err(error) = fs::create_dir_all(&path) {
             unreachable!("failed to create temp dir: {}", error);
         }
@@ -72,10 +69,11 @@ fn eval_strict(line: &str) -> Result<i32, ShellError> {
     executor::eval(&ast, &mut shell)
 }
 
-fn assert_policy_err<T: std::fmt::Debug>(result: Result<T, ShellError>, context: &str) {
+fn assert_policy_err<T>(result: Result<T, ShellError>, context: &str) {
     match result {
         Err(ShellError::Policy { .. }) => {}
-        other => unreachable!("expected policy error for {}, got {:?}", context, other),
+        Err(other) => unreachable!("expected policy error for {}, got {:?}", context, other),
+        Ok(_) => unreachable!("expected policy error for {}, got Ok", context),
     }
 }
 
@@ -96,7 +94,10 @@ fn strict_ast_gate_blocks_command_substitution() {
     assert_policy_err(eval_strict("echo \"$(bash 1>&2)\""), "eval command sub");
 
     let nested_arith = parse_line("echo $(( $(bash) ))");
-    assert_policy_err(policy.check_ast(&nested_arith), "nested command sub in arith");
+    assert_policy_err(
+        policy.check_ast(&nested_arith),
+        "nested command sub in arith",
+    );
 }
 
 #[test]
@@ -107,10 +108,7 @@ fn strict_ast_gate_blocks_backticks_and_subshells() {
         policy.check_ast(&parse_line("( /bin/echo inside )")),
         "subshell group",
     );
-    assert_policy_err(
-        eval_strict("( /bin/echo inside )"),
-        "eval subshell group",
-    );
+    assert_policy_err(eval_strict("( /bin/echo inside )"), "eval subshell group");
 }
 
 #[test]
@@ -165,10 +163,7 @@ fn strict_ast_gate_blocks_parameter_modifiers_such_as_path_slice() {
         policy.check_ast(&parse_line("echo ${HOME:-/tmp}")),
         "${HOME:-/tmp}",
     );
-    assert_policy_err(
-        eval_strict("echo ${PATH:0:1}"),
-        "eval ${PATH:0:1}",
-    );
+    assert_policy_err(eval_strict("echo ${PATH:0:1}"), "eval ${PATH:0:1}");
 
     assert!(policy.check_ast(&parse_line("echo $HOME ${HOME}")).is_ok());
 }
@@ -192,7 +187,9 @@ max_word_len = 8
         "depth budget",
     );
     assert_policy_err(
-        policy.check_ast(&parse_line("/bin/echo a; /bin/echo b; /bin/echo c; /bin/echo d")),
+        policy.check_ast(&parse_line(
+            "/bin/echo a; /bin/echo b; /bin/echo c; /bin/echo d",
+        )),
         "node budget",
     );
     assert_policy_err(
@@ -375,7 +372,10 @@ fn clean_env_hygiene_and_spoofing_protection() {
     assert_eq!(
         clean,
         vec![
-            ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
+            (
+                "PATH".to_string(),
+                "/usr/local/bin:/usr/bin:/bin".to_string()
+            ),
             ("HOME".to_string(), "/home/tester".to_string()),
             ("TERM".to_string(), "xterm-256color".to_string()),
         ]
@@ -466,4 +466,119 @@ fn invalid_toml_policies_fail_closed() {
         Policy::from_toml_str("[[exec.allow]]\npath = \"/bin/echo\"\nsha256 = \"abcd\"\n"),
         "short sha256",
     );
+}
+
+#[test]
+fn open_validated_binary_rejects_symlinks_and_shebangs_and_verifies_fd_digest() {
+    let temp = TempDir::new("openat2_verify");
+    let bin_path = temp.path().join("elf_stub");
+    let content = b"\x7fELFstub-binary-bytes";
+    must(fs::write(&bin_path, content));
+    let mut perms = must(fs::metadata(&bin_path)).permissions();
+    perms.set_mode(0o755);
+    must(fs::set_permissions(&bin_path, perms));
+
+    let link_path = temp.path().join("elf_link");
+    must(symlink(&bin_path, &link_path));
+
+    let canonical = must(fs::canonicalize(&bin_path));
+    let meta = must(fs::metadata(&canonical));
+    let digest = hex_sha256(content);
+
+    let toml = format!(
+        r#"
+name = "fd-verify"
+
+[[exec.allow]]
+path = "{}"
+sha256 = "{}"
+inode = {}
+device = {}
+"#,
+        canonical.display(),
+        digest,
+        meta.ino(),
+        meta.dev()
+    );
+    let policy = must(Policy::from_toml_str(&toml));
+    let authorized = must(policy.authorize_os_argv(&[link_path.as_os_str().to_os_string()]));
+    let validated = must(open_validated_binary(&authorized, &policy));
+    assert!(!validated.is_shebang);
+
+    let script_path = temp.path().join("script.sh");
+    must(fs::write(&script_path, "#!/bin/sh\necho hi\n"));
+    let mut script_perms = must(fs::metadata(&script_path)).permissions();
+    script_perms.set_mode(0o755);
+    must(fs::set_permissions(&script_path, script_perms));
+    let canonical_script = must(fs::canonicalize(&script_path));
+
+    let script_toml = format!(
+        r#"
+name = "no-shebang"
+
+[[exec.allow]]
+path = "{}"
+"#,
+        canonical_script.display()
+    );
+    let script_policy = must(Policy::from_toml_str(&script_toml));
+    let script_auth =
+        must(script_policy.authorize_os_argv(&[script_path.as_os_str().to_os_string()]));
+    assert_policy_err(
+        open_validated_binary(&script_auth, &script_policy),
+        "strict shebang rejection",
+    );
+}
+
+#[test]
+fn symlink_write_escape_and_dangling_symlink_are_blocked() {
+    let temp = TempDir::new("symlink_write");
+    let allowed_dir = temp.path().join("allowed");
+    let forbidden_dir = temp.path().join("forbidden");
+    must(fs::create_dir_all(&allowed_dir));
+    must(fs::create_dir_all(&forbidden_dir));
+
+    let dangling_target = forbidden_dir.join("dangling_pwned");
+    let dangling_link = allowed_dir.join("dangling");
+    must(symlink(&dangling_target, &dangling_link));
+
+    let existing_target = forbidden_dir.join("existing_pwned");
+    must(fs::write(&existing_target, "keep"));
+    let existing_link = allowed_dir.join("existing");
+    must(symlink(&existing_target, &existing_link));
+
+    let toml = format!(
+        r#"
+name = "symlink-write-guard"
+
+[ast]
+forbid_output_redirection = false
+
+[paths]
+allow_all_writes = false
+write_prefixes = ["{}"]
+"#,
+        allowed_dir.display()
+    );
+    let policy = must(Policy::from_toml_str(&toml));
+    let mut shell = Shell::with_policy(policy.clone());
+
+    assert_policy_err(
+        policy.authorize_write_target(&dangling_link.display().to_string()),
+        "dangling symlink write",
+    );
+    assert_policy_err(
+        executor::eval(
+            &parse_line(&format!(">{}", dangling_link.display())),
+            &mut shell,
+        ),
+        "dangling symlink eval write",
+    );
+    assert!(!dangling_target.exists());
+
+    assert_policy_err(
+        policy.authorize_write_target(&existing_link.display().to_string()),
+        "existing symlink write escape",
+    );
+    assert_eq!(must(fs::read_to_string(&existing_target)), "keep");
 }

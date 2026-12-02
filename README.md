@@ -19,12 +19,18 @@ eazyshell/
 │   ├── expansion.rs
 │   ├── builtins.rs
 │   ├── executor.rs
+│   ├── policy.rs
+│   ├── policy/
+│   │   ├── strict.toml
+│   │   └── permissive.toml
+│   ├── sandbox.rs
 │   └── error.rs
 ├── fuzz/
 │   ├── Cargo.toml
 │   ├── fuzz_targets/
 │   └── corpus/
 ├── tests/
+│   ├── policy.rs
 │   ├── shell_integration.rs
 │   └── fuzz_regressions.rs
 ├── .github/workflows/ci.yml

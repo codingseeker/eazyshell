@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
 
@@ -9,6 +10,7 @@ use crate::builtins::{is_builtin_name, run_builtin};
 use crate::error::ShellError;
 use crate::expansion::{expand_cmd_word, expand_word};
 use crate::policy::AuthorizedCommand;
+use crate::sandbox;
 use crate::shell::{Shell, status_code};
 
 pub fn eval(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
@@ -23,7 +25,7 @@ fn eval_checked(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
         AstNode::Pipeline { pipeline } => eval_pipeline(pipeline, shell)?,
         AstNode::And { left, right } => {
             let left_status = eval_checked(left, shell)?;
-            if left_status == 0 {
+            if left_status == 0 && shell.running {
                 eval_checked(right, shell)?
             } else {
                 left_status
@@ -31,21 +33,27 @@ fn eval_checked(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
         }
         AstNode::Or { left, right } => {
             let left_status = eval_checked(left, shell)?;
-            if left_status != 0 {
+            if left_status != 0 && shell.running {
                 eval_checked(right, shell)?
             } else {
                 left_status
             }
         }
         AstNode::Semicolon { left, right } => {
-            eval_checked(left, shell)?;
-            eval_checked(right, shell)?
+            let left_status = eval_checked(left, shell)?;
+            if !shell.running {
+                left_status
+            } else {
+                eval_checked(right, shell)?
+            }
         }
         AstNode::Background { body } => eval_background(body, shell)?,
         AstNode::Group { body } => eval_checked(body, shell)?,
         AstNode::If(s) => {
             let cond_status = eval_checked(&s.condition, shell)?;
-            if cond_status == 0 {
+            if !shell.running {
+                cond_status
+            } else if cond_status == 0 {
                 eval_checked(&s.then_body, shell)?
             } else if let Some(else_body) = &s.else_body {
                 eval_checked(else_body, shell)?
@@ -55,7 +63,11 @@ fn eval_checked(node: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
         }
         AstNode::While(s) => {
             let mut last = 0;
-            while eval_checked(&s.condition, shell)? == 0 {
+            while shell.running {
+                let cond_status = eval_checked(&s.condition, shell)?;
+                if !shell.running || cond_status != 0 {
+                    break;
+                }
                 last = eval_checked(&s.body, shell)?;
             }
             last
@@ -99,10 +111,17 @@ fn expand_argv(cmd: &Command, shell: &Shell) -> Result<Vec<String>, ShellError> 
 
 fn expand_target(raw: &str, shell: &Shell) -> Result<String, ShellError> {
     let fields = expand_word(raw, shell)?;
-    match fields.first() {
-        Some(f) => Ok(f.clone()),
-        None => Ok(String::new()),
+    let target = match fields.first() {
+        Some(f) => f.clone(),
+        None => String::new(),
+    };
+    if !target.is_empty()
+        && !Path::new(&target).is_absolute()
+        && let Some(cwd) = &shell.subshell_cwd
+    {
+        return Ok(cwd.join(&target).to_string_lossy().into_owned());
     }
+    Ok(target)
 }
 
 fn open_input(raw: &str, shell: &Shell) -> Result<File, ShellError> {
@@ -115,10 +134,16 @@ fn open_input(raw: &str, shell: &Shell) -> Result<File, ShellError> {
 fn open_output(raw: &str, append: bool, shell: &Shell) -> Result<File, ShellError> {
     let path = expand_target(raw, shell)?;
     let authorized = shell.policy.authorize_write_target(&path)?;
-    open_output_path(&authorized, append)
+    open_output_path(
+        &authorized,
+        append,
+        !shell.policy.config().paths.allow_all_writes,
+    )
 }
 
-fn open_output_path(path: &Path, append: bool) -> Result<File, ShellError> {
+fn open_output_path(path: &Path, append: bool, no_follow: bool) -> Result<File, ShellError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let mut opts = File::options();
     opts.write(true);
     if append {
@@ -127,6 +152,9 @@ fn open_output_path(path: &Path, append: bool) -> Result<File, ShellError> {
         opts.truncate(true);
     }
     opts.create(true);
+    if no_follow {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
     opts.open(path)
         .map_err(|e| ShellError::eval(format!("{}: {}", path.display(), e)))
 }
@@ -171,16 +199,57 @@ fn spawn_child(
     Ok(child)
 }
 
-fn build_process(command: &AuthorizedCommand, shell: &Shell) -> ProcessCommand {
+fn build_process(command: &AuthorizedCommand, shell: &Shell) -> Result<ProcessCommand, ShellError> {
+    let binary = sandbox::open_validated_binary(command, &shell.policy)?;
+    let env = shell.process_env();
+    let mut prepared = sandbox::prepare_sandbox(
+        &shell.policy,
+        binary,
+        command.executable(),
+        command.argv(),
+        &env,
+    )?;
     let mut process = ProcessCommand::new(command.executable());
     if let Some(args) = command.argv().get(1..) {
         process.args(args);
     }
+    if let Some(cwd) = &shell.subshell_cwd {
+        process.current_dir(cwd);
+    }
     process.env_clear();
-    for (name, value) in shell.process_env() {
+    for (name, value) in env {
         process.env(name, value);
     }
-    process
+    unsafe {
+        process.pre_exec(move || prepared.apply_pre_exec());
+    }
+    Ok(process)
+}
+
+fn run_foreground_process(
+    mut process: ProcessCommand,
+    heredoc: Option<String>,
+    capture_stdout: bool,
+    shell: &mut Shell,
+) -> Result<i32, ShellError> {
+    if capture_stdout {
+        process.stdout(Stdio::piped());
+        let child = spawn_child(&mut process, heredoc)?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| ShellError::eval(format!("{}", e)))?;
+        shell.write_stdout(&output.stdout);
+        let code = status_code(output.status);
+        shell.last_status = code;
+        return Ok(code);
+    }
+    let mut child = spawn_child(&mut process, heredoc)?;
+    let status = child
+        .wait()
+        .map_err(|e| ShellError::eval(format!("{}", e)))?;
+    let code = status_code(status);
+    shell.last_status = code;
+    Ok(code)
 }
 
 fn eval_background(body: &AstNode, shell: &mut Shell) -> Result<i32, ShellError> {
@@ -217,7 +286,7 @@ fn eval_background(body: &AstNode, shell: &mut Shell) -> Result<i32, ShellError>
             {
                 apply_assignments(&cmd.env_assigns, shell)?;
                 let argv = expand_argv(cmd, shell)?;
-                if argv.first().is_none() {
+                if argv.is_empty() {
                     shell.last_status = 0;
                     return Ok(0);
                 }
@@ -239,7 +308,7 @@ fn launch_background(
     cmd: &Command,
     shell: &mut Shell,
 ) -> Result<i32, ShellError> {
-    let mut process = build_process(authorized, shell);
+    let mut process = build_process(authorized, shell)?;
     let heredoc = configure_redirections(&mut process, cmd, shell)?;
     let child = spawn_child(&mut process, heredoc)?;
     let pid = child.id();
@@ -332,15 +401,10 @@ fn eval_command(cmd: &Command, shell: &mut Shell) -> Result<i32, ShellError> {
 
     let os_argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
     let authorized = shell.policy.authorize_os_argv(&os_argv)?;
-    let mut process = build_process(&authorized, shell);
+    let mut process = build_process(&authorized, shell)?;
     let heredoc = configure_redirections(&mut process, cmd, shell)?;
-    let mut child = spawn_child(&mut process, heredoc)?;
-    let status = child
-        .wait()
-        .map_err(|e| ShellError::eval(format!("{}", e)))?;
-    let code = status_code(status);
-    shell.last_status = code;
-    Ok(code)
+    let capture_stdout = shell.is_capturing_stdout() && cmd.outfile.is_none();
+    run_foreground_process(process, heredoc, capture_stdout, shell)
 }
 
 fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellError> {
@@ -371,20 +435,20 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
         let Some((authorized, cmd, _)) = authorized_commands.first() else {
             return Ok(0);
         };
-        let mut process = build_process(authorized, shell);
+        let mut process = build_process(authorized, shell)?;
         let heredoc = configure_redirections(&mut process, cmd, shell)?;
-        let mut child = spawn_child(&mut process, heredoc)?;
-        let status = child
-            .wait()
-            .map_err(|e| ShellError::eval(format!("{}", e)))?;
-        let code = status_code(status);
-        shell.last_status = code;
-        return Ok(code);
+        let capture_stdout = shell.is_capturing_stdout() && cmd.outfile.is_none();
+        return run_foreground_process(process, heredoc, capture_stdout, shell);
     }
+
+    let capture_last = shell.is_capturing_stdout()
+        && authorized_commands
+            .last()
+            .is_some_and(|(_, cmd, _)| cmd.outfile.is_none());
 
     let mut processes: Vec<(ProcessCommand, Option<String>)> = Vec::with_capacity(n);
     for (authorized, cmd, _) in &authorized_commands {
-        let mut process = build_process(authorized, shell);
+        let mut process = build_process(authorized, shell)?;
         let heredoc = configure_redirections(&mut process, cmd, shell)?;
         processes.push((process, heredoc));
     }
@@ -401,7 +465,7 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
         if let Some(stdout) = previous_stdout.take() {
             process.stdin(Stdio::from(stdout));
         }
-        if idx + 1 < total {
+        if idx + 1 < total || capture_last {
             process.stdout(Stdio::piped());
         }
         let mut child = match process.spawn() {
@@ -419,6 +483,12 @@ fn eval_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> Result<i32, ShellErr
         }
         previous_stdout = child.stdout.take();
         children.push(child);
+    }
+
+    if capture_last && let Some(mut last_stdout) = previous_stdout.take() {
+        let mut captured = Vec::new();
+        let _ = last_stdout.read_to_end(&mut captured);
+        shell.write_stdout(&captured);
     }
 
     let mut last_code = 0;

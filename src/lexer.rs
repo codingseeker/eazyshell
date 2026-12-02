@@ -2,6 +2,7 @@ use crate::error::ShellError;
 use crate::token::{Token, TokenType};
 
 const INIT_TOKEN_CAP: usize = 32;
+const MAX_SCAN_DEPTH: usize = 256;
 
 fn is_operator_char(c: char) -> bool {
     matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')')
@@ -65,6 +66,104 @@ fn read_braced_variable(src: &[char], start: usize) -> Result<(String, usize), S
     Err(ShellError::lex("unclosed ${", start + 1))
 }
 
+pub(crate) fn scan_arith_end(src: &[char], start: usize) -> Option<usize> {
+    scan_arith_end_depth(src, start, MAX_SCAN_DEPTH)
+}
+
+fn scan_arith_end_depth(src: &[char], start: usize, depth_limit: usize) -> Option<usize> {
+    if depth_limit == 0 {
+        return None;
+    }
+    let mut paren_depth = 1usize;
+    let mut i = start;
+    while let Some(&ch) = src.get(i) {
+        if ch == '$' && src.get(i + 1) == Some(&'(') {
+            if src.get(i + 2) == Some(&'(') {
+                let close = scan_arith_end_depth(src, i + 3, depth_limit - 1)?;
+                i = close + 1;
+                continue;
+            }
+            let close = scan_cmd_sub_end_depth(src, i + 2, depth_limit - 1)?;
+            i = close + 1;
+            continue;
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if paren_depth == 0 {
+                    if src.get(i + 1) == Some(&')') {
+                        return Some(i + 1);
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn scan_cmd_sub_end(src: &[char], start: usize) -> Option<usize> {
+    scan_cmd_sub_end_depth(src, start, MAX_SCAN_DEPTH)
+}
+
+fn scan_cmd_sub_end_depth(src: &[char], start: usize, depth_limit: usize) -> Option<usize> {
+    if depth_limit == 0 {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut in_squote = false;
+    let mut in_dquote = false;
+    let mut escaped = false;
+    let mut i = start;
+    while let Some(&ch) = src.get(i) {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_squote {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_dquote {
+            in_squote = !in_squote;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_squote {
+            in_dquote = !in_dquote;
+            i += 1;
+            continue;
+        }
+        if !in_squote && ch == '$' && src.get(i + 1) == Some(&'(') {
+            if src.get(i + 2) == Some(&'(') {
+                let close = scan_arith_end_depth(src, i + 3, depth_limit - 1)?;
+                i = close + 1;
+                continue;
+            }
+            let close = scan_cmd_sub_end_depth(src, i + 2, depth_limit - 1)?;
+            i = close + 1;
+            continue;
+        }
+        if !in_squote && !in_dquote {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn read_word(src: &[char], pos: usize) -> Result<(String, bool, usize), ShellError> {
     let mut in_squote = false;
     let mut in_dquote = false;
@@ -105,23 +204,22 @@ fn read_word(src: &[char], pos: usize) -> Result<(String, bool, usize), ShellErr
             break;
         }
         if !in_squote && c == '$' && src.get(i + 1) == Some(&'(') {
-            let mut depth = 0usize;
-            let mut j = i + 1;
-            while let Some(&jc) = src.get(j) {
-                match jc {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            j += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
+            if src.get(i + 2) == Some(&'(') {
+                let close = scan_arith_end(src, i + 3)
+                    .ok_or_else(|| ShellError::lex("unfinished $(( expression", i + 4))?;
+                i = close + 1;
+                col = i + 1;
+                continue;
             }
-            i = j;
+            let close = scan_cmd_sub_end(src, i + 2)
+                .ok_or_else(|| ShellError::lex("unfinished $(", i + 3))?;
+            i = close + 1;
+            col = i + 1;
+            continue;
+        }
+        if !in_squote && c == '$' && src.get(i + 1) == Some(&'{') {
+            let (_, after) = read_braced_variable(src, i + 2)?;
+            i = after;
             col = i + 1;
             continue;
         }
@@ -237,28 +335,10 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
         }
 
         if c == '$' && next == Some('(') && src.get(pos + 2) == Some(&'(') {
-            let mut i = pos + 3;
-            let start = i;
-            let mut paren_depth = 1usize;
-            let mut col = pos + 3;
-            while let Some(&ch) = src.get(i) {
-                match ch {
-                    '(' => paren_depth += 1,
-                    ')' => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        if paren_depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-                col += 1;
-            }
-            if paren_depth != 0 {
-                return Err(ShellError::lex("unfinished $(( expression", col));
-            }
-            if word_continues_at(&src, i + 1) {
+            let start = pos + 3;
+            let close = scan_arith_end(&src, start)
+                .ok_or_else(|| ShellError::lex("unfinished $(( expression", start + 1))?;
+            if word_continues_at(&src, close + 1) {
                 let (word, quoted, after) = read_word(&src, pos)?;
                 let type_ = if is_assignment_word(&word) {
                     TokenType::Assign
@@ -273,36 +353,18 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
                 pos = after;
                 continue;
             }
-            let expr = slice_text(&src, start, i)
-                .ok_or_else(|| ShellError::lex("unfinished $(( expression", col))?;
+            let expr = slice_text(&src, start, close - 1)
+                .ok_or_else(|| ShellError::lex("unfinished $(( expression", start + 1))?;
             push_value(&mut tokens, TokenType::Arith, expr);
-            pos = i + 2;
+            pos = close + 1;
             continue;
         }
 
         if c == '$' && next == Some('(') {
-            let mut i = pos + 2;
-            let start = i;
-            let mut paren_depth = 1usize;
-            let mut col = pos + 2;
-            while let Some(&ch) = src.get(i) {
-                match ch {
-                    '(' => paren_depth += 1,
-                    ')' => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        if paren_depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-                col += 1;
-            }
-            if paren_depth != 0 {
-                return Err(ShellError::lex("unfinished $(", col));
-            }
-            if word_continues_at(&src, i + 1) {
+            let start = pos + 2;
+            let close = scan_cmd_sub_end(&src, start)
+                .ok_or_else(|| ShellError::lex("unfinished $(", start + 1))?;
+            if word_continues_at(&src, close + 1) {
                 let (word, quoted, after) = read_word(&src, pos)?;
                 let type_ = if is_assignment_word(&word) {
                     TokenType::Assign
@@ -317,26 +379,56 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, ShellError> {
                 pos = after;
                 continue;
             }
-            let inner =
-                slice_text(&src, start, i).ok_or_else(|| ShellError::lex("unfinished $(", col))?;
+            let inner = slice_text(&src, start, close)
+                .ok_or_else(|| ShellError::lex("unfinished $(", start + 1))?;
             let full = format!("$({})", inner);
             tokens.push(Token {
                 type_: TokenType::Word,
                 value: Some(full),
                 quoted: false,
             });
-            pos = i + 1;
+            pos = close + 1;
             continue;
         }
 
         if c == '$' {
             if next == Some('{') {
                 let (var, after) = read_braced_variable(&src, pos + 2)?;
+                if word_continues_at(&src, after) {
+                    let (word, quoted, word_after) = read_word(&src, pos)?;
+                    let type_ = if is_assignment_word(&word) {
+                        TokenType::Assign
+                    } else {
+                        TokenType::Word
+                    };
+                    tokens.push(Token {
+                        type_,
+                        value: Some(word),
+                        quoted,
+                    });
+                    pos = word_after;
+                    continue;
+                }
                 push_value(&mut tokens, TokenType::VarBrace, var);
                 pos = after;
                 continue;
             }
             if let Some((name, after)) = read_variable_name(&src, pos + 1) {
+                if word_continues_at(&src, after) {
+                    let (word, quoted, word_after) = read_word(&src, pos)?;
+                    let type_ = if is_assignment_word(&word) {
+                        TokenType::Assign
+                    } else {
+                        TokenType::Word
+                    };
+                    tokens.push(Token {
+                        type_,
+                        value: Some(word),
+                        quoted,
+                    });
+                    pos = word_after;
+                    continue;
+                }
                 push_value(&mut tokens, TokenType::Var, name);
                 pos = after;
                 continue;
@@ -638,5 +730,33 @@ mod tests {
             unreachable!();
         };
         assert_eq!(tok.value.as_deref(), Some("$"));
+    }
+
+    #[test]
+    fn variable_and_arith_continuations_stay_single_word() {
+        assert_eq!(types("$p:$q"), vec![TokenType::Word]);
+        assert_eq!(values("$p:$q"), vec!["$p:$q"]);
+        assert_eq!(types("${HOME}/bin"), vec![TokenType::Word]);
+        assert_eq!(values("${HOME}/bin"), vec!["${HOME}/bin"]);
+        assert_eq!(types("$((1+2))x"), vec![TokenType::Word]);
+        assert_eq!(values("$((1+2))x"), vec!["$((1+2))x"]);
+        assert_eq!(types("$a$(echo b)"), vec![TokenType::Word]);
+        assert_eq!(values("$a$(echo b)"), vec!["$a$(echo b)"]);
+        assert_eq!(types("${a:-b c}d"), vec![TokenType::Word]);
+        assert_eq!(values("${a:-b c}d"), vec!["${a:-b c}d"]);
+    }
+
+    #[test]
+    fn nested_quoted_command_substitution_scans_properly() {
+        let input = "$(echo \"$(echo \"a)b\")\")";
+        let toks = tokenize_ok(input);
+        assert_eq!(toks.len(), 1);
+        assert_eq!(values(input), vec![input]);
+    }
+
+    #[test]
+    fn unfinished_arith_with_single_closing_paren_is_error() {
+        assert!(tokenize("$((1+2)").is_err());
+        assert!(tokenize("x$((1+2)").is_err());
     }
 }

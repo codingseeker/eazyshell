@@ -63,3 +63,21 @@ allow_all_reads = false
 allow_all_writes = false
 read_prefixes = []
 write_prefixes = []
+
+[sandbox]
+enabled = true
+enable_landlock = true
+enable_seccomp = true
+strict_landlock = true
+require_landlock_net = true
+require_landlock_scope = true
+allow_network = false
+allow_raw_sockets = false
+allow_shebang = false
+allow_exec_child = false
+drop_caps = true
+rlimit_nofile = 256
+rlimit_nproc = 0
+rlimit_as_mb = 1024
+rlimit_fsize_mb = 64
+rlimit_core = 0

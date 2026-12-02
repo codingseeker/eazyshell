@@ -13,5 +13,6 @@ pub mod expansion;
 pub mod lexer;
 pub mod parser;
 pub mod policy;
+pub mod sandbox;
 pub mod shell;
 pub mod token;

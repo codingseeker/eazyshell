@@ -26,6 +26,8 @@ pub struct PolicyConfig {
     pub env: EnvRules,
     #[serde(default)]
     pub paths: PathRules,
+    #[serde(default)]
+    pub sandbox: SandboxRules,
 }
 
 fn default_policy_name() -> String {
@@ -40,6 +42,7 @@ impl Default for PolicyConfig {
             exec: ExecRules::default(),
             env: EnvRules::default(),
             paths: PathRules::default(),
+            sandbox: SandboxRules::default(),
         }
     }
 }
@@ -80,24 +83,13 @@ impl Default for AstRules {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecRules {
     pub allow_all: bool,
     pub allow: Vec<ExecAllow>,
     pub deny_args: Vec<String>,
     pub deny_arg_prefixes: Vec<String>,
-}
-
-impl Default for ExecRules {
-    fn default() -> Self {
-        ExecRules {
-            allow_all: false,
-            allow: Vec::new(),
-            deny_args: Vec::new(),
-            deny_arg_prefixes: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,7 +157,7 @@ impl Default for EnvRules {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PathRules {
     pub allow_all_reads: bool,
@@ -174,13 +166,46 @@ pub struct PathRules {
     pub write_prefixes: Vec<String>,
 }
 
-impl Default for PathRules {
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxRules {
+    pub enabled: bool,
+    pub enable_landlock: bool,
+    pub enable_seccomp: bool,
+    pub strict_landlock: bool,
+    pub require_landlock_net: bool,
+    pub require_landlock_scope: bool,
+    pub allow_network: bool,
+    pub allow_raw_sockets: bool,
+    pub allow_shebang: bool,
+    pub allow_exec_child: bool,
+    pub drop_caps: bool,
+    pub rlimit_nofile: u64,
+    pub rlimit_nproc: u64,
+    pub rlimit_as_mb: u64,
+    pub rlimit_fsize_mb: u64,
+    pub rlimit_core: u64,
+}
+
+impl Default for SandboxRules {
     fn default() -> Self {
-        PathRules {
-            allow_all_reads: false,
-            allow_all_writes: false,
-            read_prefixes: Vec::new(),
-            write_prefixes: Vec::new(),
+        SandboxRules {
+            enabled: true,
+            enable_landlock: true,
+            enable_seccomp: true,
+            strict_landlock: true,
+            require_landlock_net: false,
+            require_landlock_scope: false,
+            allow_network: false,
+            allow_raw_sockets: false,
+            allow_shebang: false,
+            allow_exec_child: false,
+            drop_caps: true,
+            rlimit_nofile: 256,
+            rlimit_nproc: 0,
+            rlimit_as_mb: 1024,
+            rlimit_fsize_mb: 64,
+            rlimit_core: 0,
         }
     }
 }
@@ -199,6 +224,9 @@ struct AllowedExecutable {
 pub struct AuthorizedCommand {
     executable: PathBuf,
     argv: Vec<OsString>,
+    sha256: Option<Vec<u8>>,
+    inode: Option<u64>,
+    device: Option<u64>,
 }
 
 impl AuthorizedCommand {
@@ -208,6 +236,18 @@ impl AuthorizedCommand {
 
     pub fn argv(&self) -> &[OsString] {
         &self.argv
+    }
+
+    pub fn expected_sha256(&self) -> Option<&[u8]> {
+        self.sha256.as_deref()
+    }
+
+    pub fn expected_inode(&self) -> Option<u64> {
+        self.inode
+    }
+
+    pub fn expected_device(&self) -> Option<u64> {
+        self.device
     }
 }
 
@@ -248,15 +288,13 @@ impl Policy {
             None => match std::env::var_os("EAZYSHELL_PROFILE") {
                 None => Ok(Self::strict()),
                 Some(raw) => {
-                    let profile = raw
-                        .to_str()
-                        .ok_or_else(|| ShellError::policy("EAZYSHELL_PROFILE is not valid UTF-8"))?;
+                    let profile = raw.to_str().ok_or_else(|| {
+                        ShellError::policy("EAZYSHELL_PROFILE is not valid UTF-8")
+                    })?;
                     match profile {
                         "strict" => Ok(Self::strict()),
                         "permissive" => Ok(Self::permissive()),
-                        other => {
-                            Err(ShellError::policy(format!("unknown profile '{}'", other)))
-                        }
+                        other => Err(ShellError::policy(format!("unknown profile '{}'", other))),
                     }
                 }
             },
@@ -349,17 +387,20 @@ impl Policy {
         &self.config.env.path
     }
 
+    pub fn read_prefixes(&self) -> &[PathBuf] {
+        &self.read_prefixes
+    }
+
+    pub fn write_prefixes(&self) -> &[PathBuf] {
+        &self.write_prefixes
+    }
+
     pub fn check_ast(&self, node: &AstNode) -> Result<(), ShellError> {
         let mut nodes = 0usize;
         self.walk_ast(node, 0, &mut nodes)
     }
 
-    fn walk_ast(
-        &self,
-        node: &AstNode,
-        depth: usize,
-        nodes: &mut usize,
-    ) -> Result<(), ShellError> {
+    fn walk_ast(&self, node: &AstNode, depth: usize, nodes: &mut usize) -> Result<(), ShellError> {
         if depth > self.config.ast.max_depth {
             return Err(ShellError::policy("AST depth budget exceeded"));
         }
@@ -465,7 +506,9 @@ impl Policy {
             return Err(ShellError::policy("command substitution is forbidden"));
         }
         if self.config.ast.forbid_parameter_modifiers && contains_parameter_modifier(word) {
-            return Err(ShellError::policy("parameter expansion modifier is forbidden"));
+            return Err(ShellError::policy(
+                "parameter expansion modifier is forbidden",
+            ));
         }
         if self.config.ast.forbid_backticks && word.contains('`') {
             return Err(ShellError::policy("backtick substitution is forbidden"));
@@ -513,11 +556,16 @@ impl Policy {
             }
         }
 
-        let executable = if self.config.exec.allow_all {
-            match std::fs::canonicalize(Path::new(first)) {
-                Ok(path) => path,
-                Err(_) => PathBuf::from(first),
-            }
+        let (executable, sha256, inode, device) = if self.config.exec.allow_all {
+            let resolved = self.resolve_executable(first)?;
+            let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
+                ShellError::policy(format!(
+                    "cannot canonicalize executable '{}': {}",
+                    resolved.display(),
+                    error
+                ))
+            })?;
+            (canonical, None, None, None)
         } else {
             let resolved = self.resolve_executable(first)?;
             let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
@@ -529,6 +577,9 @@ impl Policy {
             })?;
             let entries = self.match_executable(&canonical)?;
             let mut check_paths = false;
+            let mut expected_sha256 = None;
+            let mut expected_inode = None;
+            let mut expected_device = None;
             for entry in entries {
                 for denied in &entry.deny_args {
                     for argument in argv.iter().skip(1) {
@@ -543,16 +594,30 @@ impl Policy {
                 if entry.check_paths {
                     check_paths = true;
                 }
+                if expected_sha256.is_none()
+                    && let Some(digest) = &entry.sha256
+                {
+                    expected_sha256 = Some(digest.clone());
+                }
+                if expected_inode.is_none()
+                    && let Some(ino) = entry.inode
+                {
+                    expected_inode = Some(ino);
+                    expected_device = entry.device;
+                }
             }
             if check_paths {
                 self.check_path_arguments(argv)?;
             }
-            canonical
+            (canonical, expected_sha256, expected_inode, expected_device)
         };
 
         Ok(AuthorizedCommand {
             executable,
             argv: argv.to_vec(),
+            sha256,
+            inode,
+            device,
         })
     }
 
@@ -620,10 +685,7 @@ impl Policy {
         )))
     }
 
-    fn match_executable(
-        &self,
-        canonical: &Path,
-    ) -> Result<Vec<&AllowedExecutable>, ShellError> {
+    fn match_executable(&self, canonical: &Path) -> Result<Vec<&AllowedExecutable>, ShellError> {
         let mut matched = Vec::new();
         for entry in &self.allowed {
             if entry.path == canonical {
@@ -734,7 +796,7 @@ impl Policy {
             })?;
             current.join(path)
         };
-        let resolved = if target.exists() {
+        let resolved = if std::fs::symlink_metadata(&target).is_ok() {
             std::fs::canonicalize(&target).map_err(|error| {
                 ShellError::policy(format!("cannot canonicalize write path: {}", error))
             })?

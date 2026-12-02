@@ -20,6 +20,12 @@ arbitrary = ["dep:arbitrary"]
 
 [dependencies]
 arbitrary = { version = "1.4", features = ["derive"], optional = true }
+caps = "0.5"
+landlock = "0.4.8"
+libc = "0.2"
+nix = { version = "0.31", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["fs", "process", "thread"] }
+seccompiler = "0.5.0"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 toml = "0.9"

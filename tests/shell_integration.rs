@@ -128,31 +128,42 @@ fn exit_sets_last_status() {
 
 #[test]
 fn output_redirection_to_file() {
-    std::fs::remove_file("/tmp/eazyshell_out_test.txt").ok();
-    let script = "/bin/echo redirected > /tmp/eazyshell_out_test.txt\nexit\n";
-    run_shell(script);
-    let content = must(std::fs::read_to_string("/tmp/eazyshell_out_test.txt"));
+    let dir = std::env::temp_dir().join(format!("eazyshell_out_test_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    let target = dir.join("out.txt");
+    let script = format!("/bin/echo redirected > {}\nexit\n", target.display());
+    run_shell(&script);
+    let content = must(std::fs::read_to_string(&target));
     assert!(content.contains("redirected"), "file was: {:?}", content);
-    std::fs::remove_file("/tmp/eazyshell_out_test.txt").ok();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn append_redirection() {
-    std::fs::remove_file("/tmp/eazyshell_append_test.txt").ok();
-    let script = "/bin/echo one >> /tmp/eazyshell_append_test.txt\n/bin/echo two >> /tmp/eazyshell_append_test.txt\nexit\n";
-    run_shell(script);
-    let content = must(std::fs::read_to_string("/tmp/eazyshell_append_test.txt"));
+    let dir = std::env::temp_dir().join(format!("eazyshell_append_test_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    let target = dir.join("append.txt");
+    let script = format!(
+        "/bin/echo one >> {}\n/bin/echo two >> {}\nexit\n",
+        target.display(),
+        target.display()
+    );
+    run_shell(&script);
+    let content = must(std::fs::read_to_string(&target));
     assert!(content.contains("one"), "file was: {:?}", content);
     assert!(content.contains("two"), "file was: {:?}", content);
-    std::fs::remove_file("/tmp/eazyshell_append_test.txt").ok();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn input_redirection_from_file() {
-    must(std::fs::write("/tmp/eazyshell_in_test.txt", "from-file\n"));
-    let out = run_shell("/bin/cat < /tmp/eazyshell_in_test.txt\nexit\n");
+    let dir = std::env::temp_dir().join(format!("eazyshell_in_test_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    let target = dir.join("in.txt");
+    must(std::fs::write(&target, "from-file\n"));
+    let out = run_shell(&format!("/bin/cat < {}\nexit\n", target.display()));
     assert!(out.contains("from-file"), "output was: {:?}", out);
-    std::fs::remove_file("/tmp/eazyshell_in_test.txt").ok();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -220,15 +231,15 @@ fn quoted_variable_keeps_spaces() {
 
 #[test]
 fn glob_matches_files() {
-    must(std::fs::write("/tmp/eazyshell_globA.txt", "x"));
-    must(std::fs::write("/tmp/eazyshell_globB.txt", "x"));
-    std::fs::remove_file("/tmp/eazyshell_globC.txt").ok();
-    let script = "/bin/echo /tmp/eazyshell_glob*.txt\nexit\n";
-    let out = run_shell(script);
-    assert!(out.contains("eazyshell_globA.txt"), "output was: {:?}", out);
-    assert!(out.contains("eazyshell_globB.txt"), "output was: {:?}", out);
-    std::fs::remove_file("/tmp/eazyshell_globA.txt").ok();
-    std::fs::remove_file("/tmp/eazyshell_globB.txt").ok();
+    let dir = std::env::temp_dir().join(format!("eazyshell_glob_test_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    must(std::fs::write(dir.join("globA.txt"), "x"));
+    must(std::fs::write(dir.join("globB.txt"), "x"));
+    let script = format!("/bin/echo {}/glob*.txt\nexit\n", dir.display());
+    let out = run_shell(&script);
+    assert!(out.contains("globA.txt"), "output was: {:?}", out);
+    assert!(out.contains("globB.txt"), "output was: {:?}", out);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -307,7 +318,15 @@ fn nested_command_substitution() {
 #[test]
 fn background_job_sets_bang_and_shows_in_jobs() {
     let out = run_shell("/bin/sleep 1 &\necho BGPID=$!\njobs\nfg\necho after-fg\nexit\n");
-    assert!(out.contains("BGPID="), "output was: {:?}", out);
+    let pid_line = out.lines().find(|line| line.starts_with("BGPID="));
+    assert!(
+        pid_line.is_some_and(|line| {
+            let pid_str = line.trim_start_matches("BGPID=");
+            !pid_str.is_empty() && pid_str.chars().all(|c| c.is_ascii_digit())
+        }),
+        "missing numeric BGPID in output: {:?}",
+        out
+    );
     assert!(out.contains("[1]"), "output was: {:?}", out);
     assert!(out.contains("after-fg"), "output was: {:?}", out);
 }
@@ -533,22 +552,32 @@ fn run_strict_shell(input: &str) -> std::process::Output {
 
 #[test]
 fn strict_profile_blocks_milestone_1_attack_vectors() {
-    std::fs::remove_file("/tmp/eazyshell_strict_short_cmd.txt").ok();
-    let script = concat!(
-        "echo \"$(bash 1>&2)\"\n",
-        "/usr/bin/p?ng\n",
-        "cat$u /etc$u/passwd$u\n",
-        "echo ${PATH:0:1}\n",
-        "> /tmp/eazyshell_strict_short_cmd.txt\n",
-        "PATH=/tmp /bin/echo nope\n",
-        "exit\n",
+    let dir = std::env::temp_dir().join(format!("eazyshell_strict_short_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    let target = dir.join("short_cmd.txt");
+    let script = format!(
+        concat!(
+            "echo \"$(bash 1>&2)\"\n",
+            "/usr/bin/p?ng\n",
+            "cat$u /etc$u/passwd$u\n",
+            "echo ${{PATH:0:1}}\n",
+            "> {}\n",
+            "PATH=/tmp /bin/echo nope\n",
+            "exit\n",
+        ),
+        target.display()
     );
-    let output = run_strict_shell(script);
+    let output = run_strict_shell(&script);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stdout.contains("nope"), "stdout was: {:?}", stdout);
-    assert!(stderr.contains("shell: policy:"), "stderr was: {:?}", stderr);
-    assert!(!std::path::Path::new("/tmp/eazyshell_strict_short_cmd.txt").exists());
+    assert!(
+        stderr.contains("shell: policy:"),
+        "stderr was: {:?}",
+        stderr
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -563,5 +592,789 @@ fn unknown_profile_fails_closed_at_startup() {
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unknown profile"), "stderr was: {:?}", stderr);
+    assert!(
+        stderr.contains("unknown profile"),
+        "stderr was: {:?}",
+        stderr
+    );
+}
+
+static PROBE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static PROBE_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn probe_binary() -> &'static std::path::Path {
+    PROBE_BIN.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("eazyshell_probe_dir_{}", std::process::id()));
+        must(std::fs::create_dir_all(&dir));
+        let src_path = dir.join("probe.rs");
+        let bin_path = dir.join("probe");
+        let source = r#"
+use std::env;
+use std::fs::File;
+use std::io::Write;
+use std::net::{TcpStream, UdpSocket};
+use std::process::Command;
+
+unsafe extern "C" {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn getppid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn main() {
+    let mut args = env::args();
+    let _ = args.next();
+    let Some(mode) = args.next() else {
+        std::process::exit(2);
+    };
+    match mode.as_str() {
+        "spawn-sh" => match Command::new("/bin/sh").arg("-c").arg("echo PWNED").status() {
+            Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+            Err(_) => std::process::exit(42),
+        },
+        "write-file" => {
+            let Some(path) = args.next() else {
+                std::process::exit(2);
+            };
+            match File::create(&path) {
+                Ok(mut f) => {
+                    let _ = f.write_all(b"ok\n");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("write-err:{:?}", e.kind());
+                    std::process::exit(43);
+                }
+            }
+        }
+        "tcp-connect" => match TcpStream::connect("127.0.0.1:9") {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("tcp-err:{:?}", e.kind());
+                std::process::exit(44);
+            }
+        },
+        "tcp6-connect" => match TcpStream::connect("[::1]:9") {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("tcp6-err:{:?}", e.kind());
+                std::process::exit(47);
+            }
+        },
+        "udp-socket" => match UdpSocket::bind("127.0.0.1:0") {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("udp-err:{:?}", e.kind());
+                std::process::exit(45);
+            }
+        },
+        "udp6-socket" => match UdpSocket::bind("[::1]:0") {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("udp6-err:{:?}", e.kind());
+                std::process::exit(48);
+            }
+        },
+        "raw-socket" => {
+            let fd = unsafe { socket(2, 3, 1) };
+            if fd >= 0 {
+                std::process::exit(0);
+            }
+            std::process::exit(46);
+        }
+        "kill-parent" => {
+            let ppid = unsafe { getppid() };
+            let rc = unsafe { kill(ppid, 15) };
+            if rc == 0 {
+                println!("KILLED_PARENT");
+                std::process::exit(0);
+            }
+            eprintln!("kill-err");
+            std::process::exit(42);
+        }
+        "status-check" => {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            for line in status.lines() {
+                if line.starts_with("NoNewPrivs:")
+                    || line.starts_with("CapInh:")
+                    || line.starts_with("CapPrm:")
+                    || line.starts_with("CapEff:")
+                    || line.starts_with("CapAmb:")
+                {
+                    println!("{}", line);
+                }
+            }
+            std::process::exit(0);
+        }
+        "fd-check" => {
+            let Some(fd_str) = args.next() else {
+                std::process::exit(2);
+            };
+            let fd: i32 = fd_str.parse().unwrap_or(-1);
+            let res = unsafe { fcntl(fd, 1) };
+            if res == -1 {
+                println!("FD_CLOSED");
+                std::process::exit(0);
+            }
+            println!("FD_OPEN:{}", res);
+            std::process::exit(49);
+        }
+        _ => std::process::exit(3),
+    }
+}
+"#;
+        must(std::fs::write(&src_path, source));
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = must(
+            Command::new(rustc)
+                .arg("--edition")
+                .arg("2024")
+                .arg("-O")
+                .arg("-o")
+                .arg(&bin_path)
+                .arg(&src_path)
+                .status(),
+        );
+        assert!(status.success(), "failed to compile probe binary");
+        bin_path
+    })
+}
+
+fn run_with_policy_toml(toml: &str, script: &str) -> std::process::Output {
+    let id = PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let policy_path = std::env::temp_dir().join(format!(
+        "eazyshell_policy_{}_{}.toml",
+        std::process::id(),
+        id
+    ));
+    must(std::fs::write(&policy_path, toml));
+    let mut child = must(
+        Command::new(env!("CARGO_BIN_EXE_eazyshell"))
+            .env("EAZYSHELL_POLICY", &policy_path)
+            .env_remove("EAZYSHELL_PROFILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!();
+    };
+    must(stdin.write_all(script.as_bytes()));
+    let output = must(child.wait_with_output());
+    let _ = std::fs::remove_file(&policy_path);
+    output
+}
+
+#[test]
+fn sandbox_blocks_gtfobins_sh_spawn() {
+    let probe = probe_binary();
+    let toml = format!(
+        r#"
+name = "gtfobins-test"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[sandbox]
+enabled = true
+strict_landlock = true
+allow_exec_child = false
+"#,
+        probe.display()
+    );
+    let script = format!("{} spawn-sh\necho RC=$?\nexit\n", probe.display());
+    let output = run_with_policy_toml(&toml, &script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("PWNED"), "stdout was: {:?}", stdout);
+    assert!(
+        stdout.contains("RC="),
+        "sandboxed probe did not run: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+    assert!(
+        !stdout.contains("RC=0"),
+        "stdout was: {:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+
+    if let Ok(find_path) = std::fs::canonicalize("/usr/bin/find") {
+        let find_toml = format!(
+            r#"
+name = "find-gtfobins"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[paths]
+allow_all_reads = true
+
+[sandbox]
+enabled = true
+strict_landlock = true
+allow_exec_child = false
+"#,
+            find_path.display()
+        );
+        let find_script = format!(
+            "{} /tmp -maxdepth 0 -exec /bin/sh -c \"echo PWNED\" \\;\necho RC=$?\nexit\n",
+            find_path.display()
+        );
+        let find_out = run_with_policy_toml(&find_toml, &find_script);
+        let find_stdout = String::from_utf8_lossy(&find_out.stdout);
+        assert!(
+            !find_stdout.contains("PWNED"),
+            "find spawned /bin/sh: {:?}",
+            find_stdout
+        );
+        assert!(
+            find_stdout.contains("RC="),
+            "find did not run: stdout={:?} stderr={:?}",
+            find_stdout,
+            String::from_utf8_lossy(&find_out.stderr)
+        );
+        assert!(
+            !find_stdout.contains("RC=0"),
+            "stdout was: {:?}",
+            find_stdout
+        );
+    }
+}
+
+#[test]
+fn sandbox_blocks_signals_to_processes_outside_the_domain() {
+    let probe = probe_binary();
+    let toml = format!(
+        r#"
+name = "signal-scope"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[sandbox]
+enabled = true
+strict_landlock = true
+require_landlock_scope = true
+allow_network = false
+"#,
+        probe.display()
+    );
+    let script = format!(
+        "{} kill-parent\necho RC=$?\necho STILL_ALIVE\nexit\n",
+        probe.display()
+    );
+    let output = run_with_policy_toml(&toml, &script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("landlock scope setup failed") || stderr.contains("landlock create failed") {
+        return;
+    }
+    assert!(
+        !stdout.contains("KILLED_PARENT"),
+        "sandboxed child signalled its parent: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("RC=42"),
+        "signal was not denied with EPERM: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("STILL_ALIVE"),
+        "parent shell did not survive: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+}
+
+#[test]
+fn sandbox_landlock_denies_unauthorized_filesystem_writes() {
+    let probe = probe_binary();
+    let base = std::env::temp_dir().join(format!("eazyshell_ll_write_{}", std::process::id()));
+    let allowed = base.join("allowed");
+    let forbidden = base.join("forbidden");
+    must(std::fs::create_dir_all(&allowed));
+    must(std::fs::create_dir_all(&forbidden));
+    let allowed_canon = must(std::fs::canonicalize(&allowed));
+    let ok_file = allowed_canon.join("ok.txt");
+    let bad_file = forbidden.join("denied.txt");
+    let _ = std::fs::remove_file(&ok_file);
+    let _ = std::fs::remove_file(&bad_file);
+
+    let toml = format!(
+        r#"
+name = "landlock-write"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[paths]
+allow_all_reads = true
+allow_all_writes = false
+write_prefixes = ["{}"]
+
+[sandbox]
+enabled = true
+strict_landlock = true
+"#,
+        probe.display(),
+        allowed_canon.display()
+    );
+
+    let script = format!(
+        "{} write-file {}\necho OKRC=$?\n{} write-file {}\necho BADRC=$?\nexit\n",
+        probe.display(),
+        ok_file.display(),
+        probe.display(),
+        bad_file.display()
+    );
+    let output = run_with_policy_toml(&toml, &script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("OKRC=0"),
+        "allowed write failed: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("BADRC=43"),
+        "forbidden write not denied: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+    assert!(
+        stderr.contains("PermissionDenied"),
+        "stderr was: {:?}",
+        stderr
+    );
+    assert!(ok_file.exists());
+    assert!(!bad_file.exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sandbox_denies_tcp_udp_raw_sockets_and_surfaces_sigsys() {
+    let probe = probe_binary();
+    let toml = format!(
+        r#"
+name = "net-deny"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[sandbox]
+enabled = true
+strict_landlock = true
+allow_network = false
+allow_raw_sockets = false
+"#,
+        probe.display()
+    );
+
+    for mode in ["tcp-connect", "udp-socket", "raw-socket"] {
+        let script = format!("{} {}\necho RC=$?\nexit\n", probe.display(), mode);
+        let output = run_with_policy_toml(&toml, &script);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected_sigsys = format!("RC={}", 128 + 31);
+        assert!(
+            stdout.contains(&expected_sigsys),
+            "mode {} did not exit with SIGSYS (159): stdout={:?} stderr={:?}",
+            mode,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn sandbox_rejects_shebang_in_strict_and_allows_in_permissive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("eazyshell_shebang_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    let script_path = dir.join("hello.sh");
+    must(std::fs::write(&script_path, "#!/bin/sh\necho SHEBANG_OK\n"));
+    let mut perms = must(std::fs::metadata(&script_path)).permissions();
+    perms.set_mode(0o755);
+    must(std::fs::set_permissions(&script_path, perms));
+
+    let strict_toml = format!(
+        r#"
+name = "strict-shebang"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[sandbox]
+enabled = true
+strict_landlock = true
+allow_shebang = false
+"#,
+        script_path.display()
+    );
+    let strict_out =
+        run_with_policy_toml(&strict_toml, &format!("{}\nexit\n", script_path.display()));
+    let strict_stdout = String::from_utf8_lossy(&strict_out.stdout);
+    let strict_stderr = String::from_utf8_lossy(&strict_out.stderr);
+    assert!(!strict_stdout.contains("SHEBANG_OK"));
+    assert!(
+        strict_stderr.contains("shebang script"),
+        "stderr was: {:?}",
+        strict_stderr
+    );
+
+    let perm_toml = r#"
+name = "permissive-shebang"
+
+[exec]
+allow_all = true
+
+[paths]
+allow_all_reads = true
+allow_all_writes = true
+
+[sandbox]
+enabled = true
+strict_landlock = false
+allow_shebang = true
+allow_exec_child = true
+"#;
+    let perm_out = run_with_policy_toml(perm_toml, &format!("{}\nexit\n", script_path.display()));
+    let perm_stdout = String::from_utf8_lossy(&perm_out.stdout);
+    assert!(
+        perm_stdout.contains("SHEBANG_OK"),
+        "permissive shebang failed: stdout={:?} stderr={:?}",
+        perm_stdout,
+        String::from_utf8_lossy(&perm_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sandbox_degrades_gracefully_in_best_effort_profile() {
+    let toml = r#"
+name = "best-effort"
+
+[exec]
+allow_all = true
+
+[paths]
+allow_all_reads = true
+allow_all_writes = true
+
+[sandbox]
+enabled = true
+strict_landlock = false
+require_landlock_net = false
+require_landlock_scope = false
+allow_exec_child = true
+"#;
+    let out = run_with_policy_toml(toml, "/bin/echo best-effort-ok\nexit\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("best-effort-ok"),
+        "stdout={:?} stderr={:?}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn sandbox_landlock_v4_denies_tcp_connect_when_supported() {
+    let probe = probe_binary();
+    let toml = format!(
+        r#"
+name = "landlock-v4-net"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[sandbox]
+enabled = true
+enable_landlock = true
+enable_seccomp = false
+strict_landlock = true
+require_landlock_net = true
+allow_network = false
+"#,
+        probe.display()
+    );
+    let output = run_with_policy_toml(
+        &toml,
+        &format!("{} tcp-connect\necho RC=$?\nexit\n", probe.display()),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("landlock net setup failed") || stderr.contains("landlock create failed") {
+        return;
+    }
+    assert!(
+        stdout.contains("RC=44"),
+        "expected TCP connect failure from Landlock v4: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+    assert!(
+        stderr.contains("PermissionDenied"),
+        "expected PermissionDenied from Landlock v4: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+}
+
+#[test]
+fn command_substitution_variables_positions_and_multiple() {
+    let out = run_shell(concat!(
+        "v=alpha\n",
+        "echo $(echo $v)\n",
+        "$(echo echo) START_OK\n",
+        "echo $(echo $v)-lead mid-$(echo $v)-end tail-$(echo $v)\n",
+        "a=one; b=two; echo $(echo $a):$(echo $b):$(echo three)\n",
+        "exit\n",
+    ));
+    assert!(out.contains("alpha\n"), "output was: {:?}", out);
+    assert!(out.contains("START_OK"), "output was: {:?}", out);
+    assert!(
+        out.contains("alpha-lead mid-alpha-end tail-alpha"),
+        "output was: {:?}",
+        out
+    );
+    assert!(out.contains("one:two:three"), "output was: {:?}", out);
+}
+
+#[test]
+fn command_substitution_multi_level_nesting_and_variables() {
+    let out = run_shell(concat!(
+        "x=L3\n",
+        "echo $(echo L1 $(echo L2 $(echo $x)))\n",
+        "echo $(echo \"a)b\")\n",
+        "exit\n",
+    ));
+    assert!(out.contains("L1 L2 L3"), "output was: {:?}", out);
+    assert!(out.contains("a)b"), "output was: {:?}", out);
+}
+
+#[test]
+fn command_substitution_empty_spaces_and_newlines() {
+    let out = run_shell(concat!(
+        "echo \"E[$(echo -n \"\")]\"\n",
+        "echo \"S[$(echo \"a   b\")]\"\n",
+        "echo \"N[$(/bin/printf 'line1\\nline2\\n\\n')]\"\n",
+        "echo UNQ=$(/bin/printf 'p\\nq\\n')\n",
+        "exit\n",
+    ));
+    assert!(out.contains("E[]"), "output was: {:?}", out);
+    assert!(out.contains("S[a   b]"), "output was: {:?}", out);
+    assert!(out.contains("N[line1\nline2]"), "output was: {:?}", out);
+    assert!(out.contains("UNQ=p q"), "output was: {:?}", out);
+}
+
+#[test]
+fn command_substitution_undefined_vars_and_parent_isolation() {
+    let out = run_shell(concat!(
+        "echo \"U[$(echo $DEFINITELY_UNSET_SUB_VAR)]\"\n",
+        "p=outer\n",
+        "echo $(p=inner; q=sub; echo $p:$q)\n",
+        "echo AFTER=$p:$q\n",
+        "echo SUBEXIT=$(echo inside; exit 7; echo never)\n",
+        "echo STILL_RUNNING\n",
+        "exit\n",
+    ));
+    assert!(out.contains("U[]"), "output was: {:?}", out);
+    assert!(out.contains("inner:sub"), "output was: {:?}", out);
+    assert!(out.contains("AFTER=outer:"), "output was: {:?}", out);
+    assert!(out.contains("SUBEXIT=inside"), "output was: {:?}", out);
+    assert!(!out.contains("never"), "output was: {:?}", out);
+    assert!(out.contains("STILL_RUNNING"), "output was: {:?}", out);
+}
+
+#[test]
+fn command_substitution_edge_cases_and_continuations() {
+    let dir = std::env::temp_dir().join(format!("eazyshell_cmdsub_edge_{}", std::process::id()));
+    must(std::fs::create_dir_all(&dir));
+    let sub_file = dir.join("note.txt");
+    must(std::fs::write(&sub_file, "cwd-ok\n"));
+
+    let script = format!(
+        concat!(
+            "g=hello\n",
+            "echo $g-world ${{g}}-world $((1+2))-world\n",
+            "echo $g$(echo :there) ${{g}}$(echo :here)\n",
+            "echo $(echo \"$(echo \"a)b\")\")\n",
+            "echo $(echo {{a,b}})\n",
+            "echo \"NL[$(/bin/printf 'line1\\n\\nline2\\n\\n\\n')]\"\n",
+            "echo \"ESC[\\$(/bin/echo NOT_RUN)]\" 'SQ[$(/bin/echo NOT_RUN)]'\n",
+            "echo IFEXIT=$(if exit 0; then echo BAD_THEN; fi)\n",
+            "echo SUBCWD=$(cd {}; /bin/cat note.txt)\n",
+            "echo PARENT_RUNNING\n",
+            "exit\n",
+        ),
+        dir.display()
+    );
+    let out = run_shell(&script);
+    assert!(
+        out.contains("hello-world hello-world 3-world"),
+        "output was: {:?}",
+        out
+    );
+    assert!(
+        out.contains("hello:there hello:here"),
+        "output was: {:?}",
+        out
+    );
+    assert!(out.contains("a)b"), "output was: {:?}", out);
+    assert!(out.contains("a b"), "output was: {:?}", out);
+    assert!(out.contains("NL[line1\n\nline2]"), "output was: {:?}", out);
+    assert!(
+        out.contains("ESC[$(/bin/echo NOT_RUN)] SQ[$(/bin/echo NOT_RUN)]"),
+        "output was: {:?}",
+        out
+    );
+    assert!(!out.contains("ESC[NOT_RUN]"), "output was: {:?}", out);
+    assert!(!out.contains("SQ[NOT_RUN]"), "output was: {:?}", out);
+    assert!(!out.contains("BAD_THEN"), "output was: {:?}", out);
+    assert!(out.contains("SUBCWD=cwd-ok"), "output was: {:?}", out);
+    assert!(out.contains("PARENT_RUNNING"), "output was: {:?}", out);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sandbox_enforces_no_new_privs_zero_caps_ipv6_block_and_closes_fds() {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let probe = probe_binary();
+    let status_toml = format!(
+        r#"
+name = "kernel-status-check"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[paths]
+read_prefixes = ["/proc"]
+
+[sandbox]
+enabled = true
+strict_landlock = true
+allow_network = false
+allow_raw_sockets = false
+drop_caps = true
+"#,
+        probe.display()
+    );
+    let status_out = run_with_policy_toml(
+        &status_toml,
+        &format!("{} status-check\nexit\n", probe.display()),
+    );
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_stdout.contains("NoNewPrivs:\t1"),
+        "NoNewPrivs not enabled: stdout={:?} stderr={:?}",
+        status_stdout,
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    for cap in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+        let expected = format!("{}\t0000000000000000", cap);
+        assert!(
+            status_stdout.contains(&expected),
+            "{} not zeroed: stdout={:?}",
+            cap,
+            status_stdout
+        );
+    }
+
+    let toml = format!(
+        r#"
+name = "kernel-hardening-check"
+
+[[exec.allow]]
+path = "{}"
+check_paths = false
+
+[sandbox]
+enabled = true
+strict_landlock = true
+allow_network = false
+allow_raw_sockets = false
+drop_caps = true
+"#,
+        probe.display()
+    );
+    let denied_status_out =
+        run_with_policy_toml(&toml, &format!("{} status-check\nexit\n", probe.display()));
+    assert!(
+        !String::from_utf8_lossy(&denied_status_out.stdout).contains("NoNewPrivs:"),
+        "proc read was unexpectedly allowed without /proc prefix"
+    );
+
+    for mode in ["tcp6-connect", "udp6-socket"] {
+        let script = format!("{} {}\necho RC=$?\nexit\n", probe.display(), mode);
+        let output = run_with_policy_toml(&toml, &script);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected_sigsys = format!("RC={}", 128 + 31);
+        assert!(
+            stdout.contains(&expected_sigsys),
+            "mode {} did not exit with SIGSYS (159): stdout={:?} stderr={:?}",
+            mode,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let id = PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let policy_path = std::env::temp_dir().join(format!(
+        "eazyshell_fd_policy_{}_{}.toml",
+        std::process::id(),
+        id
+    ));
+    must(std::fs::write(&policy_path, &toml));
+    let leak_file = must(std::fs::File::open("/dev/null"));
+    let leak_raw = leak_file.as_raw_fd();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eazyshell"));
+    cmd.env("EAZYSHELL_POLICY", &policy_path)
+        .env_remove("EAZYSHELL_PROFILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(leak_raw, 7) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = must(cmd.spawn());
+    let Some(stdin) = child.stdin.as_mut() else {
+        unreachable!();
+    };
+    must(stdin.write_all(format!("{} fd-check 7\nexit\n", probe.display()).as_bytes()));
+    let fd_out = must(child.wait_with_output());
+    let _ = std::fs::remove_file(&policy_path);
+    let fd_stdout = String::from_utf8_lossy(&fd_out.stdout);
+    assert!(
+        fd_stdout.contains("FD_CLOSED"),
+        "child inherited fd 7: stdout={:?} stderr={:?}",
+        fd_stdout,
+        String::from_utf8_lossy(&fd_out.stderr)
+    );
 }

@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::Child;
 
 use crate::error::ShellError;
 use crate::policy::Policy;
+
+const MAX_SUBSHELL_DEPTH: usize = 64;
 
 pub enum JobStatus {
     Running,
@@ -27,6 +31,9 @@ pub struct Shell {
     pub next_job_id: usize,
     pub last_bg_pid: Option<i32>,
     pub policy: Policy,
+    pub subshell_cwd: Option<PathBuf>,
+    capture_stdout: Option<Vec<u8>>,
+    subshell_depth: usize,
 }
 
 impl Shell {
@@ -41,9 +48,7 @@ impl Shell {
 
     pub fn with_policy(policy: Policy) -> Self {
         let environment: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(name, value)| {
-                Some((name.into_string().ok()?, value.into_string().ok()?))
-            })
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .collect();
         let variables = policy.sanitize_env(&environment);
         Shell {
@@ -57,7 +62,62 @@ impl Shell {
             next_job_id: 1,
             last_bg_pid: None,
             policy,
+            subshell_cwd: None,
+            capture_stdout: None,
+            subshell_depth: 0,
         }
+    }
+
+    pub fn fork_subshell(&self) -> Result<Self, ShellError> {
+        if self.subshell_depth >= MAX_SUBSHELL_DEPTH {
+            return Err(ShellError::eval("command substitution nested too deeply"));
+        }
+        let cwd = self
+            .subshell_cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        Ok(Shell {
+            variables: self.variables.clone(),
+            aliases: self.aliases.clone(),
+            last_status: self.last_status,
+            oldpwd: self.oldpwd.clone(),
+            running: true,
+            pending_heredocs: VecDeque::new(),
+            jobs: Vec::new(),
+            next_job_id: 1,
+            last_bg_pid: self.last_bg_pid,
+            policy: self.policy.clone(),
+            subshell_cwd: cwd,
+            capture_stdout: Some(Vec::new()),
+            subshell_depth: self.subshell_depth + 1,
+        })
+    }
+
+    pub fn is_capturing_stdout(&self) -> bool {
+        self.capture_stdout.is_some()
+    }
+
+    pub fn write_stdout(&mut self, bytes: &[u8]) {
+        if let Some(buf) = self.capture_stdout.as_mut() {
+            buf.extend_from_slice(bytes);
+        } else {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(bytes);
+            let _ = out.flush();
+        }
+    }
+
+    pub fn write_stdout_line(&mut self, line: &str) {
+        if let Some(buf) = self.capture_stdout.as_mut() {
+            buf.extend_from_slice(line.as_bytes());
+            buf.push(b'\n');
+        } else {
+            println!("{}", line);
+        }
+    }
+
+    pub fn take_captured_stdout(&mut self) -> Vec<u8> {
+        self.capture_stdout.take().unwrap_or_default()
     }
 
     pub fn process_env(&self) -> Vec<(String, String)> {

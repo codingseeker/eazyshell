@@ -22,10 +22,10 @@ pub fn run_builtin(name: &str, args: &[String], shell: &mut Shell) -> i32 {
     match name {
         "cd" => do_cd(args, shell),
         "exit" => do_exit(args, shell),
-        "pwd" => do_pwd(),
+        "pwd" => do_pwd(shell),
         "export" => do_export(args, shell),
         "unset" => do_unset(args, shell),
-        "echo" => do_echo(args),
+        "echo" => do_echo(args, shell),
         "alias" => do_alias(args, shell),
         "type" => do_type(args, shell),
         "jobs" => do_jobs(shell),
@@ -47,13 +47,20 @@ fn job_status_label(status: &crate::shell::JobStatus) -> String {
 
 fn do_jobs(shell: &mut Shell) -> i32 {
     shell.reap_jobs();
-    for job in &shell.jobs {
-        println!(
-            "[{}] {} {}",
-            job.id,
-            job_status_label(&job.status),
-            job.cmdline
-        );
+    let lines: Vec<String> = shell
+        .jobs
+        .iter()
+        .map(|job| {
+            format!(
+                "[{}] {} {}",
+                job.id,
+                job_status_label(&job.status),
+                job.cmdline
+            )
+        })
+        .collect();
+    for line in lines {
+        shell.write_stdout_line(&line);
     }
     0
 }
@@ -164,6 +171,29 @@ fn do_cd(args: &[String], shell: &mut Shell) -> i32 {
         }
     };
 
+    if let Some(current) = shell.subshell_cwd.clone() {
+        let candidate = if Path::new(&dir).is_absolute() {
+            std::path::PathBuf::from(&dir)
+        } else {
+            current.join(&dir)
+        };
+        match std::fs::canonicalize(&candidate) {
+            Ok(canonical) if canonical.is_dir() => {
+                shell.oldpwd = Some(current.to_string_lossy().into_owned());
+                shell.subshell_cwd = Some(canonical);
+                return 0;
+            }
+            Ok(_) => {
+                eprintln!("eazyshell: cd: {}: Not a directory", dir);
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("eazyshell: cd: {}: {}", dir, e);
+                return 1;
+            }
+        }
+    }
+
     let current = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
@@ -184,10 +214,14 @@ fn do_cd(args: &[String], shell: &mut Shell) -> i32 {
     }
 }
 
-fn do_pwd() -> i32 {
+fn do_pwd(shell: &mut Shell) -> i32 {
+    if let Some(cwd) = shell.subshell_cwd.clone() {
+        shell.write_stdout_line(&cwd.display().to_string());
+        return 0;
+    }
     match std::env::current_dir() {
         Ok(cwd) => {
-            println!("{}", cwd.display());
+            shell.write_stdout_line(&cwd.display().to_string());
             0
         }
         Err(e) => {
@@ -199,8 +233,13 @@ fn do_pwd() -> i32 {
 
 fn do_export(args: &[String], shell: &mut Shell) -> i32 {
     if args.len() < 2 {
-        for (name, value) in &shell.variables {
-            println!("{}={}", name, value);
+        let lines: Vec<String> = shell
+            .variables
+            .iter()
+            .map(|(name, value)| format!("{}={}", name, value))
+            .collect();
+        for line in lines {
+            shell.write_stdout_line(&line);
         }
         return 0;
     }
@@ -227,40 +266,44 @@ fn do_unset(args: &[String], shell: &mut Shell) -> i32 {
     0
 }
 
-fn do_echo(args: &[String]) -> i32 {
+fn do_echo(args: &[String], shell: &mut Shell) -> i32 {
     let mut start = 1usize;
     let mut newline = true;
     if args.get(1).map(|s| s.as_str()) == Some("-n") {
         newline = false;
         start = 2;
     }
+    let mut out = String::new();
     for (i, arg) in args.get(start..).unwrap_or(&[]).iter().enumerate() {
         if i > 0 {
-            print!(" ");
+            out.push(' ');
         }
-        print!("{}", arg);
+        out.push_str(arg);
     }
     if newline {
-        println!();
-    } else {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
+        out.push('\n');
     }
+    shell.write_stdout(out.as_bytes());
     0
 }
 
 fn do_alias(args: &[String], shell: &mut Shell) -> i32 {
     if args.len() < 2 {
-        for (name, value) in &shell.aliases {
-            println!("alias {}='{}'", name, value);
+        let lines: Vec<String> = shell
+            .aliases
+            .iter()
+            .map(|(name, value)| format!("alias {}='{}'", name, value))
+            .collect();
+        for line in lines {
+            shell.write_stdout_line(&line);
         }
         return 0;
     }
     for arg in args.get(1..).unwrap_or(&[]) {
         match arg.split_once('=') {
             Some((name, value)) => shell.set_alias(name, value),
-            None => match shell.get_alias(arg) {
-                Some(value) => println!("alias {}='{}'", arg, value),
+            None => match shell.get_alias(arg).map(|value| value.to_string()) {
+                Some(value) => shell.write_stdout_line(&format!("alias {}='{}'", arg, value)),
                 None => eprintln!("eazyshell: alias: {}: not found", arg),
             },
         }
@@ -273,18 +316,18 @@ fn do_type(args: &[String], shell: &mut Shell) -> i32 {
         return 0;
     };
     if is_builtin_name(arg) {
-        println!("{} is a shell builtin", arg);
+        shell.write_stdout_line(&format!("{} is a shell builtin", arg));
         return 0;
     }
-    if let Some(value) = shell.get_alias(arg) {
-        println!("{} is aliased to '{}'", arg, value);
+    if let Some(value) = shell.get_alias(arg).map(|v| v.to_string()) {
+        shell.write_stdout_line(&format!("{} is aliased to '{}'", arg, value));
         return 0;
     }
     if let Some(path) = find_in_path(arg, shell) {
-        println!("{} is {}", arg, path);
+        shell.write_stdout_line(&format!("{} is {}", arg, path));
         return 0;
     }
-    println!("{} not found", arg);
+    shell.write_stdout_line(&format!("{} not found", arg));
     1
 }
 
@@ -340,9 +383,15 @@ mod tests {
 
     #[test]
     fn export_without_args_prints_all() {
-        let mut s = shell_with(&[("A", "1"), ("B", "2")]);
-        let rc = run_builtin("export", &["export".to_string()], &mut s);
+        let s = shell_with(&[("A", "1"), ("B", "2")]);
+        let mut sub = match s.fork_subshell() {
+            Ok(sub) => sub,
+            Err(e) => unreachable!("fork_subshell failed: {}", e),
+        };
+        let rc = run_builtin("export", &["export".to_string()], &mut sub);
         assert_eq!(rc, 0);
+        let out = String::from_utf8_lossy(&sub.take_captured_stdout()).into_owned();
+        assert_eq!(out, "A=1\nB=2\n");
     }
 
     #[test]
@@ -364,9 +413,22 @@ mod tests {
 
     #[test]
     fn echo_without_n_flag_adds_newline() {
-        let mut s = shell_with(&[]);
-        let rc = run_builtin("echo", &argv(&["echo", "hi"]), &mut s);
+        let s = shell_with(&[]);
+        let mut sub = match s.fork_subshell() {
+            Ok(sub) => sub,
+            Err(e) => unreachable!("fork_subshell failed: {}", e),
+        };
+        let rc = run_builtin("echo", &argv(&["echo", "hi"]), &mut sub);
         assert_eq!(rc, 0);
+        assert_eq!(sub.take_captured_stdout(), b"hi\n");
+
+        let mut sub_n = match s.fork_subshell() {
+            Ok(sub) => sub,
+            Err(e) => unreachable!("fork_subshell failed: {}", e),
+        };
+        let rc_n = run_builtin("echo", &argv(&["echo", "-n", "hi"]), &mut sub_n);
+        assert_eq!(rc_n, 0);
+        assert_eq!(sub_n.take_captured_stdout(), b"hi");
     }
 
     #[test]

@@ -1,6 +1,7 @@
-use std::io::Write;
-
 use crate::error::ShellError;
+use crate::executor;
+use crate::lexer::{scan_arith_end, scan_cmd_sub_end, tokenize};
+use crate::parser;
 use crate::shell::Shell;
 
 const DEFAULT_IFS: &str = " \t\n";
@@ -60,32 +61,80 @@ fn is_ifs(c: char) -> bool {
     DEFAULT_IFS.contains(c)
 }
 
+fn split_command_lines(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut in_squote = false;
+    let mut in_dquote = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+
+    for (i, &c) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && !in_squote {
+            escaped = true;
+            continue;
+        }
+        if c == '\'' && !in_dquote {
+            in_squote = !in_squote;
+            continue;
+        }
+        if c == '"' && !in_squote {
+            in_dquote = !in_dquote;
+            continue;
+        }
+        if !in_squote && !in_dquote {
+            if c == '(' {
+                paren_depth += 1;
+            } else if c == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else if c == '\n' && paren_depth == 0 {
+                let segment = text_range(&chars, start, i);
+                if !segment.trim().is_empty() {
+                    lines.push(segment);
+                }
+                start = i + 1;
+            }
+        }
+    }
+
+    let tail = text_range(&chars, start, chars.len());
+    if !tail.trim().is_empty() {
+        lines.push(tail);
+    }
+    lines
+}
+
 fn command_substitute(inner: &str, shell: &Shell) -> Result<String, ShellError> {
-    let exe = std::env::current_exe()
-        .map_err(|e| ShellError::eval(format!("command substitution: {}", e)))?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.env_clear();
-    for (name, value) in shell.process_env() {
-        cmd.env(name, value);
-    }
-    let mut child = cmd
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| ShellError::eval(format!("command substitution: {}", e)))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(inner.as_bytes());
-        let _ = stdin.flush();
+    let lines = split_command_lines(inner);
+    if lines.is_empty() {
+        return Ok(String::new());
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ShellError::eval(format!("command substitution: {}", e)))?;
+    let mut subshell = shell.fork_subshell()?;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens = tokenize(trimmed)?;
+        if tokens.is_empty() {
+            continue;
+        }
+        let ast = parser::parse(&tokens)?;
+        executor::eval(&ast, &mut subshell)?;
+        if !subshell.running {
+            break;
+        }
+    }
 
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let trimmed = text.trim_end_matches(['\n', '\r']);
+    let captured = subshell.take_captured_stdout();
+    let text = String::from_utf8_lossy(&captured).into_owned();
+    let trimmed = text.trim_end_matches('\n');
     Ok(trimmed.to_string())
 }
 
@@ -102,7 +151,7 @@ fn text_range(chars: &[char], start: usize, end: usize) -> String {
 
 fn push_expanded(text: &mut String, quoted_out: &mut Vec<bool>, value: &str, in_dquote: bool) {
     text.push_str(value);
-    quoted_out.extend(std::iter::repeat_n(in_dquote, value.len()));
+    quoted_out.extend(std::iter::repeat_n(in_dquote, value.chars().count()));
 }
 
 fn expand_variant(raw: &str, shell: &Shell) -> Result<Expanded, ShellError> {
@@ -211,52 +260,22 @@ fn expand_dollar(
 
     if char_at(chars, start + 1) == Some('(') {
         if char_at(chars, start + 2) == Some('(') {
-            let mut depth = 1usize;
-            let mut i = start + 3;
-            while let Some(ch) = char_at(chars, i) {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            if i >= n {
+            let Some(close) = scan_arith_end(chars, start + 3) else {
                 return Err(ShellError::eval("unfinished arithmetic expansion"));
-            }
-            let expr = text_range(chars, start + 3, i);
+            };
+            let expr = text_range(chars, start + 3, close - 1);
             let value = eval_arith(&expr, shell)?.to_string();
             push_expanded(text, quoted_out, &value, in_dquote);
-            return Ok(i - start + 2);
+            return Ok(close - start + 1);
         }
 
-        let mut depth = 1usize;
-        let mut i = start + 2;
-        while let Some(ch) = char_at(chars, i) {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        if i >= n {
+        let Some(close) = scan_cmd_sub_end(chars, start + 2) else {
             return Err(ShellError::eval("unfinished command substitution"));
-        }
-        let inner = text_range(chars, start + 2, i);
+        };
+        let inner = text_range(chars, start + 2, close);
         let value = command_substitute(&inner, shell)?;
         push_expanded(text, quoted_out, &value, in_dquote);
-        return Ok(i - start + 1);
+        return Ok(close - start + 1);
     }
 
     if char_at(chars, start + 1) == Some('{') {
@@ -457,33 +476,78 @@ fn brace_expand_into(raw: &str, out: &mut Vec<String>, depth: usize) {
     }
 }
 
+fn skip_dollar_expansion(chars: &[char], idx: usize) -> Option<usize> {
+    if chars.get(idx) != Some(&'$') {
+        return None;
+    }
+    if chars.get(idx + 1) == Some(&'(') {
+        if chars.get(idx + 2) == Some(&'(') {
+            return scan_arith_end(chars, idx + 3).map(|close| close + 1);
+        }
+        return scan_cmd_sub_end(chars, idx + 2).map(|close| close + 1);
+    }
+    if chars.get(idx + 1) == Some(&'{') {
+        let mut depth = 1usize;
+        let mut j = idx + 2;
+        while let Some(&ch) = chars.get(j) {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
 fn find_unquoted_char(chars: &[char], target: char) -> Option<usize> {
     let mut in_squote = false;
     let mut in_dquote = false;
     let mut escaped = false;
-    for (i, &c) in chars.iter().enumerate() {
+    let mut i = 0usize;
+    while let Some(&c) = chars.get(i) {
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
         if c == '\\' && !in_squote {
             escaped = true;
+            i += 1;
             continue;
         }
         if c == '\'' && !in_dquote {
             in_squote = !in_squote;
+            i += 1;
             continue;
         }
         if c == '"' && !in_squote {
             in_dquote = !in_dquote;
+            i += 1;
             continue;
         }
-        if !in_squote && !in_dquote && c == target {
-            if target == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
+        if !in_squote && !in_dquote {
+            if c == '$'
+                && let Some(next_i) = skip_dollar_expansion(chars, i)
+            {
+                i = next_i;
                 continue;
             }
-            return Some(i);
+            if c == target {
+                if target == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
+                    i += 1;
+                    continue;
+                }
+                return Some(i);
+            }
         }
+        i += 1;
     }
     None
 }
@@ -493,28 +557,37 @@ fn find_matching_brace(chars: &[char], open: usize) -> Option<usize> {
     let mut in_dquote = false;
     let mut escaped = false;
     let mut depth = 0usize;
-    for i in open..chars.len() {
-        let Some(&c) = chars.get(i) else {
-            continue;
-        };
+    let mut i = open;
+    while let Some(&c) = chars.get(i) {
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
         if c == '\\' && !in_squote {
             escaped = true;
+            i += 1;
             continue;
         }
         if c == '\'' && !in_dquote {
             in_squote = !in_squote;
+            i += 1;
             continue;
         }
         if c == '"' && !in_squote {
             in_dquote = !in_dquote;
+            i += 1;
             continue;
         }
         if !in_squote && !in_dquote {
+            if c == '$'
+                && let Some(next_i) = skip_dollar_expansion(chars, i)
+            {
+                i = next_i;
+                continue;
+            }
             if c == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
+                i += 1;
                 continue;
             }
             if c == '{' {
@@ -526,6 +599,7 @@ fn find_matching_brace(chars: &[char], open: usize) -> Option<usize> {
                 }
             }
         }
+        i += 1;
     }
     None
 }
@@ -538,26 +612,38 @@ fn split_top_commas(inner: &str) -> Vec<String> {
     let mut escaped = false;
     let mut depth = 0usize;
     let mut start = 0usize;
+    let mut i = 0usize;
 
-    for (i, &c) in chars.iter().enumerate() {
+    while let Some(&c) = chars.get(i) {
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
         if c == '\\' && !in_squote {
             escaped = true;
+            i += 1;
             continue;
         }
         if c == '\'' && !in_dquote {
             in_squote = !in_squote;
+            i += 1;
             continue;
         }
         if c == '"' && !in_squote {
             in_dquote = !in_dquote;
+            i += 1;
             continue;
         }
         if !in_squote && !in_dquote {
+            if c == '$'
+                && let Some(next_i) = skip_dollar_expansion(&chars, i)
+            {
+                i = next_i;
+                continue;
+            }
             if c == '{' && i > 0 && chars.get(i - 1) == Some(&'$') {
+                i += 1;
                 continue;
             }
             if c == '{' {
@@ -574,6 +660,7 @@ fn split_top_commas(inner: &str) -> Vec<String> {
                 start = i + 1;
             }
         }
+        i += 1;
     }
     parts.push(
         chars
@@ -1207,5 +1294,41 @@ mod tests {
         let s = shell_with(&[]);
         let fields = expand_single("\"*\"", &s);
         assert_eq!(fields, vec!["*"]);
+    }
+
+    #[test]
+    fn command_substitution_in_process_inherits_vars_and_isolates_parent() {
+        let mut s = Shell::with_policy(crate::policy::Policy::permissive());
+        s.variables.push(("g".to_string(), "hello".to_string()));
+        assert_eq!(expand_single("$(echo $g)-world", &s), vec!["hello-world"]);
+        assert_eq!(
+            expand_single("$(echo L1 $(echo L2 $(echo $g)))", &s),
+            vec!["L1", "L2", "hello"]
+        );
+        assert_eq!(expand_single("$(g=mutated; echo $g)", &s), vec!["mutated"]);
+        assert_eq!(s.get_var("g"), Some("hello"));
+        assert_eq!(expand_single("\"$(echo \"a)b\")\"", &s), vec!["a)b"]);
+        assert_eq!(expand_single("A$()B", &s), vec!["AB"]);
+    }
+
+    #[test]
+    fn command_substitution_nested_quotes_braces_and_depth_limit() {
+        let s = Shell::with_policy(crate::policy::Policy::permissive());
+        assert_eq!(
+            expand_single("$(echo \"$(echo \"a)b\")\")", &s),
+            vec!["a)b"]
+        );
+        assert_eq!(expand_single("$(echo {a,b})", &s), vec!["a", "b"]);
+        assert!(expand_word("$((1+2)", &s).is_err());
+
+        let mut deep = String::new();
+        for _ in 0..70 {
+            deep.push_str("$(echo ");
+        }
+        deep.push('x');
+        for _ in 0..70 {
+            deep.push(')');
+        }
+        assert!(expand_word(&deep, &s).is_err());
     }
 }
