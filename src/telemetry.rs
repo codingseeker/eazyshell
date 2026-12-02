@@ -64,10 +64,23 @@ impl Telemetry {
         };
         let key_path = environment_value("VAULTSH_SIGNING_KEY")
             .or_else(|| environment_value("EAZYSHELL_SIGNING_KEY"));
-        let chain = AuditChain::open(Path::new(&log_path), key_path.as_deref().map(Path::new))?;
+        let telemetry = Self::from_paths(
+            policy_name,
+            Path::new(&log_path),
+            key_path.as_deref().map(Path::new),
+        )?;
+        Ok(Some(telemetry))
+    }
+
+    pub fn from_paths(
+        policy_name: &str,
+        log_path: &Path,
+        key_path: Option<&Path>,
+    ) -> Result<Self, ShellError> {
+        let chain = AuditChain::open(log_path, key_path)?;
         let mut telemetry = Telemetry::new(chain)?;
         telemetry.log_session_start(policy_name)?;
-        Ok(Some(telemetry))
+        Ok(telemetry)
     }
 
     fn new(chain: AuditChain) -> Result<Self, ShellError> {

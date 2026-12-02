@@ -16,5 +16,7 @@ pub mod parser;
 pub mod policy;
 pub mod sandbox;
 pub mod shell;
+#[cfg(feature = "ssh")]
+pub mod ssh;
 pub mod telemetry;
 pub mod token;

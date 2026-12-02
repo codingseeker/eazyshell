@@ -150,6 +150,8 @@ impl Default for EnvRules {
                 "CDPATH".to_string(),
                 "EAZYSHELL_PROFILE".to_string(),
                 "EAZYSHELL_POLICY".to_string(),
+                "VAULTSH_PROFILE".to_string(),
+                "VAULTSH_POLICY".to_string(),
                 "EAZYSHELL_AUDIT_LOG".to_string(),
                 "EAZYSHELL_SIGNING_KEY".to_string(),
                 "VAULTSH_AUDIT_LOG".to_string(),
@@ -264,6 +266,14 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub fn strict_toml() -> &'static str {
+        STRICT_PROFILE
+    }
+
+    pub fn permissive_toml() -> &'static str {
+        PERMISSIVE_PROFILE
+    }
+
     pub fn strict() -> Self {
         match Self::from_toml_str(STRICT_PROFILE) {
             Ok(policy) => policy,
@@ -278,30 +288,40 @@ impl Policy {
         }
     }
 
+    pub fn from_profile_name(profile: &str) -> Result<Self, ShellError> {
+        match profile {
+            "strict" => Ok(Self::strict()),
+            "permissive" => Ok(Self::permissive()),
+            other => Err(ShellError::policy(format!("unknown profile '{}'", other))),
+        }
+    }
+
     pub fn from_environment() -> Result<Self, ShellError> {
-        match std::env::var_os("EAZYSHELL_POLICY") {
+        let policy_var =
+            std::env::var_os("VAULTSH_POLICY").or_else(|| std::env::var_os("EAZYSHELL_POLICY"));
+        match policy_var {
             Some(raw) => {
                 let path = raw
                     .to_str()
-                    .ok_or_else(|| ShellError::policy("EAZYSHELL_POLICY is not valid UTF-8"))?;
+                    .ok_or_else(|| ShellError::policy("policy path env var is not valid UTF-8"))?;
                 if path.is_empty() {
-                    return Err(ShellError::policy("EAZYSHELL_POLICY is empty"));
+                    return Err(ShellError::policy("policy path env var is empty"));
                 }
                 Self::from_path(path)
             }
-            None => match std::env::var_os("EAZYSHELL_PROFILE") {
-                None => Ok(Self::strict()),
-                Some(raw) => {
-                    let profile = raw.to_str().ok_or_else(|| {
-                        ShellError::policy("EAZYSHELL_PROFILE is not valid UTF-8")
-                    })?;
-                    match profile {
-                        "strict" => Ok(Self::strict()),
-                        "permissive" => Ok(Self::permissive()),
-                        other => Err(ShellError::policy(format!("unknown profile '{}'", other))),
+            None => {
+                let profile_var = std::env::var_os("VAULTSH_PROFILE")
+                    .or_else(|| std::env::var_os("EAZYSHELL_PROFILE"));
+                match profile_var {
+                    None => Ok(Self::strict()),
+                    Some(raw) => {
+                        let profile = raw.to_str().ok_or_else(|| {
+                            ShellError::policy("profile env var is not valid UTF-8")
+                        })?;
+                        Self::from_profile_name(profile)
                     }
                 }
-            },
+            }
         }
     }
 
@@ -653,6 +673,8 @@ impl Policy {
                 || text.starts_with("CDPATH=")
                 || text.starts_with("EAZYSHELL_POLICY=")
                 || text.starts_with("EAZYSHELL_PROFILE=")
+                || text.starts_with("VAULTSH_POLICY=")
+                || text.starts_with("VAULTSH_PROFILE=")
                 || text.starts_with("EAZYSHELL_AUDIT_LOG=")
                 || text.starts_with("EAZYSHELL_SIGNING_KEY=")
                 || text.starts_with("VAULTSH_AUDIT_LOG=")

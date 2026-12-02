@@ -1,10 +1,14 @@
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 
+use crate::ast::AstNode;
 use crate::error::ShellError;
+use crate::executor;
+use crate::lexer::tokenize;
+use crate::parser;
 use crate::policy::{AuthorizedCommand, Policy};
 use crate::telemetry::Telemetry;
 
@@ -46,11 +50,24 @@ impl Shell {
 
     pub fn from_environment() -> Result<Self, ShellError> {
         let policy = Policy::from_environment()?;
+        Self::from_policy(policy)
+    }
+
+    pub fn from_policy(policy: Policy) -> Result<Self, ShellError> {
         let mut shell = Self::with_policy(policy);
         if let Some(telemetry) = Telemetry::from_env(shell.policy.name())? {
             shell.telemetry = Some(Arc::new(Mutex::new(telemetry)));
         }
         Ok(shell)
+    }
+
+    pub fn with_policy_and_telemetry(
+        policy: Policy,
+        telemetry: Option<Arc<Mutex<Telemetry>>>,
+    ) -> Self {
+        let mut shell = Self::with_policy(policy);
+        shell.telemetry = telemetry;
+        shell
     }
 
     pub fn with_policy(policy: Policy) -> Self {
@@ -104,6 +121,19 @@ impl Shell {
 
     pub fn is_capturing_stdout(&self) -> bool {
         self.capture_stdout.is_some()
+    }
+
+    pub fn enable_stdout_capture(&mut self) {
+        if self.capture_stdout.is_none() {
+            self.capture_stdout = Some(Vec::new());
+        }
+    }
+
+    pub fn drain_captured_stdout(&mut self) -> Vec<u8> {
+        match self.capture_stdout.as_mut() {
+            Some(buf) => std::mem::take(buf),
+            None => Vec::new(),
+        }
     }
 
     pub fn write_stdout(&mut self, bytes: &[u8]) {
@@ -300,4 +330,92 @@ pub fn status_code(status: std::process::ExitStatus) -> i32 {
 pub fn exit_parts(status: std::process::ExitStatus) -> (i32, Option<i32>) {
     use std::os::unix::process::ExitStatusExt;
     (status.code().unwrap_or(-1), status.signal())
+}
+
+pub fn eval_line_with_heredocs(
+    line: &str,
+    input: Option<&mut dyn BufRead>,
+    shell: &mut Shell,
+) -> Result<i32, ShellError> {
+    let tokens = tokenize(line)?;
+    let ast = parser::parse(&tokens)?;
+    shell.audit_ast(&ast)?;
+    shell.policy.check_ast(&ast)?;
+    if let Some(reader) = input {
+        collect_heredocs(&ast, reader, shell)?;
+    }
+    executor::eval(&ast, shell)
+}
+
+pub fn collect_heredocs(
+    node: &AstNode,
+    input: &mut dyn BufRead,
+    shell: &mut Shell,
+) -> Result<(), ShellError> {
+    match node {
+        AstNode::Command { command } => {
+            if let Some(delim) = &command.heredoc_delim {
+                shell
+                    .pending_heredocs
+                    .push_back(read_heredoc_body(delim, input)?);
+            }
+            Ok(())
+        }
+        AstNode::Pipeline { pipeline } => {
+            for cmd in &pipeline.commands {
+                if let Some(delim) = &cmd.heredoc_delim {
+                    shell
+                        .pending_heredocs
+                        .push_back(read_heredoc_body(delim, input)?);
+                }
+            }
+            Ok(())
+        }
+        AstNode::And { left, right }
+        | AstNode::Or { left, right }
+        | AstNode::Semicolon { left, right } => {
+            collect_heredocs(left, input, shell)?;
+            collect_heredocs(right, input, shell)
+        }
+        AstNode::Group { body } | AstNode::Background { body } => {
+            collect_heredocs(body, input, shell)
+        }
+        AstNode::If(s) => {
+            collect_heredocs(&s.condition, input, shell)?;
+            collect_heredocs(&s.then_body, input, shell)?;
+            if let Some(else_body) = &s.else_body {
+                collect_heredocs(else_body, input, shell)?;
+            }
+            Ok(())
+        }
+        AstNode::While(s) => {
+            collect_heredocs(&s.condition, input, shell)?;
+            collect_heredocs(&s.body, input, shell)
+        }
+        AstNode::For(s) => collect_heredocs(&s.body, input, shell),
+    }
+}
+
+fn read_heredoc_body(delim: &str, input: &mut dyn BufRead) -> Result<String, ShellError> {
+    let mut body = String::new();
+    loop {
+        let mut line = String::new();
+        match input.read_line(&mut line) {
+            Ok(0) => return Err(ShellError::eval("heredoc: unexpected end of input")),
+            Ok(_) => {}
+            Err(e) => return Err(ShellError::eval(format!("heredoc: {}", e))),
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        if line == delim {
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    Ok(body)
 }
